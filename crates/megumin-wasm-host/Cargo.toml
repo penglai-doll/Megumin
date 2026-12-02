@@ -1,0 +1,21 @@
+[package]
+name = "megumin-wasm-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+megumin-plugin-api.workspace = true
+megumin-rules.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+directories.workspace = true
+wasmparser = "0.240"
+tokio = { workspace = true, optional = true }
+wasmtime = { version = "37", optional = true, default-features = false, features = ["std","runtime","cranelift"] }
+
+[features]
+wasm-runtime = ["dep:wasmtime","dep:tokio"]

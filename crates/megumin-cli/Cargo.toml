@@ -1,0 +1,24 @@
+[package]
+name = "megumin-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "megumin"
+path = "src/main.rs"
+
+[dependencies]
+megumin-plugin-api.workspace = true
+megumin-core.workspace = true
+megumin-server.workspace = true
+megumin-mcp.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+clap.workspace = true
+tempfile = "3"
+
+[features]
+frida-native = ["megumin-server/frida-native"]
+wasm-runtime = ["megumin-server/wasm-runtime"]

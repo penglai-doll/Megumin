@@ -1,0 +1,19 @@
+/target/
+/src-tauri/target/
+/src-tauri/gen/
+/dist/
+/frontend/node_modules/
+/frontend/dist/
+/frontend/*.tsbuildinfo
+**/__pycache__/
+*.pyc
+.env
+.env.*
+.DS_Store
+Thumbs.db
+
+# Internal development notes & prompts (kept local only)
+/docs/BACKEND_SPEC.md
+/docs/GPT_*.md
+/docs/V2_*.md
+/docs/V3_*.md

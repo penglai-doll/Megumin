@@ -1,0 +1,43 @@
+[package]
+name = "megumin-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+megumin-plugin-api.workspace = true
+megumin-core.workspace = true
+megumin-traffic.workspace = true
+megumin-emulator.workspace = true
+megumin-apk.workspace = true
+megumin-dex.workspace = true
+megumin-elf.workspace = true
+megumin-rules.workspace = true
+megumin-dynamic.workspace = true
+megumin-ai.workspace = true
+megumin-mcp.workspace = true
+megumin-wasm-host.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+axum.workspace = true
+tower-http.workspace = true
+tokio-stream.workspace = true
+futures-util.workspace = true
+include_dir = "0.7"
+mime_guess = "2"
+tempfile = "3"
+
+[features]
+frida-native = ["megumin-dynamic/frida-native"]
+wasm-runtime = ["megumin-wasm-host/wasm-runtime"]
+
+[dev-dependencies]
+rust-entropy-scanner = {path="../../examples/plugins/rust-entropy-scanner"}
+zip.workspace = true
+reqwest.workspace = true
+tokio-tungstenite = "0.28"
+sha1 = "0.10"
+adler2 = "2"
+smali = "0.7"

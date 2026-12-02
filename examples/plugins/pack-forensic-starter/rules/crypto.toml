@@ -1,0 +1,6 @@
+id = "FORENSIC-ECB"
+title = "发现 ECB 算法配置字符串"
+severity = "low"
+category = "Crypto"
+pattern = "(?i)^AES/ECB/"
+remediation = "核对实际调用点和数据用途，记录方法与反编译行号。"

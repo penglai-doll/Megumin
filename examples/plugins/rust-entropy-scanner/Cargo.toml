@@ -1,0 +1,9 @@
+[package]
+name = "rust-entropy-scanner"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+megumin-plugin-api = { path = "../../../crates/megumin-plugin-api" }
+
+[workspace]

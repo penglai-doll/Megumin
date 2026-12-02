@@ -1,0 +1,87 @@
+{
+  "appearance": {
+    "chuunibyou": false,
+    "theme": "obsidian",
+    "illustration": "full",
+    "motion": "system",
+    "experience": "simple",
+    "onboardingCompleted": false
+  },
+  "editor": {
+    "uiFont": "Inter",
+    "scale": 100,
+    "codeFont": "Cascadia Code",
+    "codeSize": 13,
+    "lineHeight": 1.55,
+    "ligatures": true,
+    "view": "java",
+    "lineNumbers": "line"
+  },
+  "ai": {
+    "provider": "deepseek",
+    "baseUrl": "https://api.deepseek.com/v1",
+    "model": "deepseek-chat",
+    "temperature": 0.3,
+    "maxTokens": 4096
+  },
+  "agent": {
+    "maxToolRounds": 8,
+    "permissionMode": "interactive",
+    "systemPrompt": "",
+    "includeContext": true,
+    "mcpEnabled": true,
+    "mcpPort": 7331
+  },
+  "plugins": {
+    "directories": [],
+    "excludedPackages": [
+      "androidx.*",
+      "android.support.*",
+      "kotlin.*",
+      "kotlinx.*",
+      "com.google.android.*"
+    ],
+    "memoryMb": 32,
+    "timeoutMs": 5000,
+    "disabled": []
+  },
+  "runtime": {
+    "screenMode": "h264",
+    "emulatorCores": 4,
+    "emulatorMemoryMb": 4096,
+    "emulatorGpu": "auto",
+    "screenMaxSize": 720,
+    "screenBitrateMbps": 4,
+    "sdkPath": "",
+    "adbPath": "",
+    "devices": [],
+    "proxyPort": 8888,
+    "sandboxDir": "",
+    "panes": [
+      "probe",
+      "traffic"
+    ],
+    "vertical": false
+  },
+  "layout": {},
+  "storage": {
+    "baseDir": "",
+    "workspacesDir": "",
+    "exportsDir": "",
+    "scriptsDir": "",
+    "pluginsDir": "",
+    "sandboxDir": ""
+  },
+  "analysis": {
+    "includeQuickDynamic": false,
+    "dynamicTimeoutSec": 20,
+    "dynamicAutoInstall": true,
+    "dynamicCaptureTraffic": true,
+    "dynamicDefaultProbes": [
+      "probe.crypto",
+      "probe.network",
+      "probe.storage",
+      "probe.native_register"
+    ]
+  }
+}

@@ -1,0 +1,238 @@
+{
+  "project": "megumin",
+  "displayName": "MEGUMIN — Crimson APK Analysis Workbench",
+  "version": "0.1.0",
+  "defaults": {
+    "host": "127.0.0.1",
+    "port": 7331,
+    "wsPath": "/ws",
+    "mcpHttpPath": "/mcp",
+    "apiBase": "/api"
+  },
+  "builtinPlugins": [
+    {
+      "id": "plugin.apk-core",
+      "name": "ApkUnsealer",
+      "kind": "builtin_rust",
+      "tools": [
+        "apk.get_summary",
+        "apk.get_manifest",
+        "apk.list_files",
+        "apk.read_file_text",
+        "apk.resolve_resource",
+        "static.resources"
+      ]
+    },
+    {
+      "id": "plugin.apk-dossier",
+      "name": "基础档案",
+      "kind": "builtin_rust",
+      "tools": [
+        "dossier.get_full_profile"
+      ]
+    },
+    {
+      "id": "plugin.dex-decompiler",
+      "name": "CrimsonDex",
+      "kind": "builtin_rust",
+      "tools": [
+        "dex.list_classes",
+        "dex.decompile_class",
+        "dex.disassemble_smali",
+        "dex.find_xrefs",
+        "dex.search_strings",
+        "dex.search_code",
+        "static.search",
+        "static.usages",
+        "static.call_hierarchy",
+        "static.annotations",
+        "static.annotate",
+        "dex.control_flow"
+      ]
+    },
+    {
+      "id": "plugin.elf-inspector",
+      "name": "NativeElfForge",
+      "kind": "builtin_rust",
+      "tools": [
+        "elf.list_libraries",
+        "elf.inspect_library",
+        "elf.list_functions",
+        "elf.decompile_function",
+        "elf.get_function_context"
+      ]
+    },
+    {
+      "id": "plugin.crimson-rules",
+      "name": "ChunchunmaruAudit",
+      "kind": "builtin_rust",
+      "tools": [
+        "rules.run_audit",
+        "rules.list_findings",
+        "rules.list_rules"
+      ]
+    },
+    {
+      "id": "plugin.dynamic-instrumentation",
+      "name": "CrimsonResonance",
+      "kind": "builtin_rust",
+      "tools": [
+        "dynamic.list_devices",
+        "dynamic.list_processes",
+        "dynamic.attach",
+        "dynamic.deploy_probe",
+        "dynamic.detach",
+        "dynamic.list_probes",
+        "dynamic.trace_method",
+        "dynamic.run_script"
+      ]
+    },
+    {
+      "id": "plugin.chomusuke-ai",
+      "name": "ChomusukeFamiliar",
+      "kind": "builtin_rust",
+      "tools": [
+        "ai.summarize_workspace",
+        "ai.explain_class",
+        "ai.generate_trace_probe",
+        "ai.explain_traffic_flow",
+        "ai.generate_native_probe"
+      ]
+    },
+    {
+      "id": "plugin.dynamic-traffic",
+      "name": "网络流量",
+      "kind": "builtin_rust",
+      "tools": [
+        "traffic.start_proxy",
+        "traffic.stop_proxy",
+        "traffic.status",
+        "traffic.list_flows",
+        "traffic.get_flow",
+        "traffic.export_ca",
+        "traffic.export_har",
+        "traffic.export_curl",
+        "traffic.replay_flow",
+        "traffic.install_ca_device"
+      ]
+    },
+    {
+      "id": "plugin.dynamic-sysmon",
+      "name": "系统与存储监控",
+      "kind": "builtin_rust",
+      "tools": [
+        "sysmon.stream_logcat",
+        "sysmon.list_sandbox_files",
+        "sysmon.read_shared_prefs",
+        "sysmon.query_sqlite",
+        "sysmon.dump_activity_stack"
+      ]
+    },
+    {
+      "id": "plugin.dynamic-inspector",
+      "name": "内存与模块",
+      "kind": "builtin_rust",
+      "tools": [
+        "inspector.list_modules",
+        "inspector.search_loaded_classes",
+        "inspector.describe_class",
+        "inspector.inspect_instances"
+      ]
+    },
+    {
+      "id": "plugin.synergy",
+      "name": "分析联动",
+      "kind": "builtin_rust",
+      "tools": [
+        "synergy.correlate_flow",
+        "synergy.attach_with_traffic",
+        "synergy.stop"
+      ]
+    },
+    {
+      "id": "plugin.emulator",
+      "name": "模拟器与沙箱",
+      "kind": "builtin_rust",
+      "tools": [
+        "emulator.detect",
+        "emulator.bind",
+        "emulator.launch",
+        "emulator.stop",
+        "emulator.snapshot",
+        "emulator.check_env",
+        "emulator.sandbox_status",
+        "emulator.verify",
+        "emulator.provision",
+        "emulator.download",
+        "emulator.quick_launch",
+        "emulator.app_action",
+        "emulator.setup_sandbox"
+      ]
+    },
+    {
+      "id": "plugin.dynamic-frameworks",
+      "tools": [
+        "frameworks.status",
+        "frameworks.modules",
+        "frameworks.logs",
+        "framework.toggle_magisk_module",
+        "framework.set_lsposed_scope",
+        "framework.manage_frida_server"
+      ],
+      "name": "沙箱框架",
+      "kind": "builtin_rust"
+    }
+  ],
+  "explosionDag": [
+    {
+      "id": "stage.unseal",
+      "pluginId": "plugin.apk-core",
+      "dependsOn": []
+    },
+    {
+      "id": "stage.manifest",
+      "pluginId": "plugin.apk-core",
+      "dependsOn": [
+        "stage.unseal"
+      ]
+    },
+    {
+      "id": "stage.dex_index",
+      "pluginId": "plugin.dex-decompiler",
+      "dependsOn": [
+        "stage.unseal"
+      ]
+    },
+    {
+      "id": "stage.elf_audit",
+      "pluginId": "plugin.elf-inspector",
+      "dependsOn": [
+        "stage.unseal"
+      ]
+    },
+    {
+      "id": "stage.static_rules",
+      "pluginId": "plugin.crimson-rules",
+      "dependsOn": [
+        "stage.manifest",
+        "stage.dex_index",
+        "stage.elf_audit"
+      ]
+    },
+    {
+      "id": "stage.ai_verdict",
+      "pluginId": "plugin.chomusuke-ai",
+      "dependsOn": [
+        "stage.static_rules"
+      ]
+    },
+    {
+      "id": "stage.dynamic_triage",
+      "pluginId": "plugin.dynamic-instrumentation",
+      "dependsOn": [
+        "stage.static_rules"
+      ],
+      "optional": true
+    }
+  ]
+}

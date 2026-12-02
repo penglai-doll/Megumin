@@ -1,0 +1,26 @@
+[package]
+name = "megumin-dynamic"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rusqlite = { version = "0.37", features = ["bundled", "hooks", "limits"] }
+tempfile = "3"
+sha2.workspace = true
+jpeg-encoder = "0.6.1"
+quick-xml = "0.32"
+megumin-plugin-api.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+tokio.workspace = true
+parking_lot.workspace = true
+frida = { version = "0.17.2", optional = true }
+url = "2"
+regex.workspace = true
+chrono.workspace = true
+
+[features]
+frida-native = ["dep:frida"]

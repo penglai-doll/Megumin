@@ -1,0 +1,21 @@
+[package]
+name = "megumin-dex"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+megumin-plugin-api.workspace = true
+megumin-apk.workspace = true
+megumin-core.workspace = true
+serde.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+serde_json.workspace = true
+droidsaw-dex.workspace = true
+regex.workspace = true
+tokio.workspace = true
+adler2 = "2"
+
+[dev-dependencies]
+sha1 = "0.10"

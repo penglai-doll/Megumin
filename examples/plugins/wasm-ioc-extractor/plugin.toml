@@ -1,0 +1,9 @@
+id = "example.wasm-ioc"
+name = "URL 主机提取器"
+version = "0.1.0"
+kind = "wasm"
+wasm = "plugin.wasm"
+[[tools]]
+id = "example.wasm-ioc.hosts"
+description = "提取输入文本中 HTTP 和 HTTPS 地址的主机名"
+inputSchema = { type="object", properties={ text={type="string"} }, required=["text"], additionalProperties=false }

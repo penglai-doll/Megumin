@@ -1,0 +1,32 @@
+{
+  "rizin": {
+    "ref": "v0.9.1",
+    "licenses": {
+      "COPYING": "94a9ed024d3859793618152ea559a168bbcbb5e2",
+      "COPYING.LESSER": "65c5ca88a67c30becee01c5a8816d964b03862f9",
+      "LICENSES/Apache-2.0.txt": "137069b823873b8bcf42979bcf8e9371052d26a2",
+      "LICENSES/BSD-2-Clause.txt": "b0e20f53822fdf3b85f379ce9c85c81eefb428a2",
+      "LICENSES/BSD-3-Clause.txt": "6c9eef8d8c8e513a0d828f33d9a7a8859e469312",
+      "LICENSES/CC-BY-SA-4.0.txt": "a73481c4be14b761eddf04cb18317cbc63416dc6",
+      "LICENSES/CC-PDDC.txt": "b64dfd6b700a46b6f2c4f0afcc59a7ab32b69935",
+      "LICENSES/CC0-1.0.txt": "0e259d42c996742e9e3cba14c677129b2c1b6311",
+      "LICENSES/GPL-1.0-or-later.txt": "b3a222308b5342c30feecc37fcce2d153ad6aa77",
+      "LICENSES/GPL-2.0-only.txt": "17cb286430a4d8094e473d06bd7f50f40438ddba",
+      "LICENSES/GPL-2.0-or-later.txt": "17cb286430a4d8094e473d06bd7f50f40438ddba",
+      "LICENSES/GPL-3.0-or-later.txt": "d41c0bd98feb776ef7d81efbc1b5447e0284a187",
+      "LICENSES/LGPL-2.0-or-later.txt": "eb3a4cd1dba061409b6ac37fa50327f428740c8d",
+      "LICENSES/LGPL-2.1-only.txt": "c9aa53018e7609d2481f8c617a23276cbdfd81ee",
+      "LICENSES/LGPL-2.1-or-later.txt": "c9aa53018e7609d2481f8c617a23276cbdfd81ee",
+      "LICENSES/LGPL-3.0-only.txt": "c9287dd363f6297420bfc4e43a6e9d4f7cee5807",
+      "LICENSES/MIT.txt": "2071b23b0e08594ea6bc99ac71129ef992abf498",
+      "LICENSES/NCSA.txt": "cf5413effa25a89cae2ef0de21ade82e3672cb3b"
+    }
+  },
+  "rz-ghidra": {
+    "ref": "v0.9.0",
+    "licenses": {
+      "COPYING": "0a041280bd00a9d068f503b8ee7ce35214bd24a1",
+      "LICENSES/LGPL-3.0-or-later.txt": "0a041280bd00a9d068f503b8ee7ce35214bd24a1"
+    }
+  }
+}

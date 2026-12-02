@@ -1,0 +1,14 @@
+[package]
+name = "megumin-rules"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+megumin-plugin-api.workspace = true
+megumin-dex.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true

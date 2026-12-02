@@ -1,0 +1,26 @@
+[package]
+name = "megumin-desktop"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "megumin"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+megumin-server = { path = "../crates/megumin-server" }
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tokio = { version = "1", features = ["sync"] }
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+wasm-runtime = ["megumin-server/wasm-runtime"]
+frida-native = ["megumin-server/frida-native"]
+
+[profile.release]
+strip = true

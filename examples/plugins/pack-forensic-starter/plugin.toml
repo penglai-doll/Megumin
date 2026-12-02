@@ -1,0 +1,5 @@
+id = "example.forensic"
+name = "取证入门包"
+kind = "declarative_pack"
+version = "0.1.0"
+description = "可复核的规则、应用遥测与证据复查指引"
