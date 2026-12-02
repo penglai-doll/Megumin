@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   Palette,
   CaseSensitive,
@@ -11,10 +11,20 @@ import {
   Check,
   LoaderCircle,
   Info,
-  ShieldCheck,
+  FolderOpen,
+  FileSearch,
+  ExternalLink,
+  RefreshCw,
+  Github,
+  Sparkles,
+  Download,
 } from 'lucide-react';
-import { EmulatorPanel } from './EmulatorPanel';
+import { EmulatorPanel, type DetectedRuntimePaths } from './EmulatorPanel';
 import { usePrefs, type Settings } from '../settings';
+
+const GITHUB_REPO_URL = 'https://github.com/penglai-doll/Megumin';
+const GITHUB_RELEASES_URL = 'https://github.com/penglai-doll/Megumin/releases';
+
 type SettingsSection = Exclude<keyof Settings, 'layout'>;
 type Section = SettingsSection | 'about';
 type Field = {
@@ -26,7 +36,22 @@ type Field = {
   max?: number;
   step?: number;
   kind?: 'list' | 'text' | 'toggle';
+  pathKind?: 'dir' | 'file';
+  placeholder?: string;
 };
+type UpdateCheckResult = {
+  currentVersion: string;
+  latestVersion?: string;
+  hasUpdate: boolean;
+  releaseName?: string;
+  releaseUrl?: string;
+  publishedAt?: string;
+  notes?: string;
+  error?: string;
+  repoUrl?: string;
+  releasesUrl?: string;
+};
+
 const options = (...pairs: string[]) => pairs.map((p) => p.split('|'));
 const sections: {
   id: SettingsSection;
@@ -39,7 +64,11 @@ const sections: {
     title: '外观与风格',
     icon: Palette,
     fields: [
-      { key: 'experience', label:'上手模式', options:options('simple|简洁模式','expert|专业模式') },
+      {
+        key: 'experience',
+        label: '上手模式',
+        options: options('simple|简洁模式', 'expert|专业模式'),
+      },
       { key: 'chuunibyou', label: '中二模式', kind: 'toggle' },
       {
         key: 'theme',
@@ -158,19 +187,54 @@ const sections: {
       { key: 'timeoutMs', label: 'WASM 执行超时 (ms)', min: 100, max: 60000 },
     ],
   },
-  {id:'storage',title:'存储与路径',icon:Blocks,fields:[
-    {key:'baseDir',label:'默认存储目录'},{key:'workspacesDir',label:'工作区目录'},{key:'exportsDir',label:'导出目录'},
-    {key:'scriptsDir',label:'脚本目录'},{key:'pluginsDir',label:'插件目录'},{key:'sandboxDir',label:'沙箱目录'}]},
-  {id:'analysis',title:'一键分析策略',icon:Search,fields:[
-    {key:'includeQuickDynamic',label:'包含快速动态分析',kind:'toggle'},
-    {key:'dynamicTimeoutSec',label:'动态采样时间（秒）',min:1,max:300},
-    {key:'dynamicAutoInstall',label:'自动安装当前 APK',kind:'toggle'},
-    {key:'dynamicCaptureTraffic',label:'采集网络活动',kind:'toggle'},{key:'dynamicDefaultProbes',label:'默认动态探针 ID',kind:'list'}]},
+  {
+    id: 'storage',
+    title: '存储与路径',
+    icon: Blocks,
+    fields: [
+      { key: 'baseDir', label: '默认存储目录', pathKind: 'dir' },
+      { key: 'workspacesDir', label: '工作区目录', pathKind: 'dir' },
+      { key: 'exportsDir', label: '导出目录', pathKind: 'dir' },
+      { key: 'scriptsDir', label: '脚本目录', pathKind: 'dir' },
+      { key: 'pluginsDir', label: '插件目录', pathKind: 'dir' },
+      { key: 'sandboxDir', label: '沙箱目录', pathKind: 'dir' },
+    ],
+  },
+  {
+    id: 'analysis',
+    title: '一键分析策略',
+    icon: Search,
+    fields: [
+      { key: 'includeQuickDynamic', label: '包含快速动态分析', kind: 'toggle' },
+      { key: 'dynamicTimeoutSec', label: '动态采样时间（秒）', min: 1, max: 300 },
+      { key: 'dynamicAutoInstall', label: '自动安装当前 APK', kind: 'toggle' },
+      { key: 'dynamicCaptureTraffic', label: '采集网络活动', kind: 'toggle' },
+      { key: 'dynamicDefaultProbes', label: '默认动态探针 ID', kind: 'list' },
+    ],
+  },
   {
     id: 'runtime',
     title: '模拟器与运行环境',
     icon: Monitor,
     fields: [
+      {
+        key: 'sdkPath',
+        label: 'Android SDK 目录',
+        pathKind: 'dir',
+        placeholder: '留空自动探测本机或随包 SDK',
+      },
+      {
+        key: 'adbPath',
+        label: 'ADB 可执行文件',
+        pathKind: 'file',
+        placeholder: '留空自动探测 adb.exe',
+      },
+      {
+        key: 'sandboxDir',
+        label: '离线沙箱目录',
+        pathKind: 'dir',
+        placeholder: '留空自动发现 Megumin-Lab 沙箱',
+      },
       {
         key: 'emulatorCores',
         label: '模拟器 CPU 核心数',
@@ -237,14 +301,12 @@ const sections: {
           '12|12 Mbps (极清)'
         ),
       },
-      { key: 'sdkPath', label: 'Android SDK 路径' },
-      { key: 'adbPath', label: 'ADB 路径' },
-      { key: 'devices', label: '本地模拟器地址（每行一项）', kind: 'list' },
       { key: 'proxyPort', label: '抓包代理端口', min: 1, max: 65535 },
-      { key: 'sandboxDir', label: '离线沙箱目录' },
+      { key: 'devices', label: '额外本机模拟器地址（每行一项）', kind: 'list' },
     ],
   },
 ];
+
 const providers: Record<string, [string, string]> = {
   deepseek: ['https://api.deepseek.com/v1', 'deepseek-chat'],
   openai: ['https://api.openai.com/v1', ''],
@@ -252,6 +314,16 @@ const providers: Record<string, [string, string]> = {
   anthropic_compat: ['', ''],
   custom: ['', ''],
 };
+
+async function openExternalUrl(url: string) {
+  const invoke = window.__TAURI_INTERNALS__?.invoke;
+  if (invoke) {
+    await invoke('open_external_url', { url });
+    return;
+  }
+  window.open(url, '_blank', 'noopener,noreferrer');
+}
+
 export function SettingsModal({
   close,
   onApplied,
@@ -264,22 +336,50 @@ export function SettingsModal({
   runtime?: ReactNode;
 }) {
   const { settings, saved, preview, save, t, hasKey, client } = usePrefs();
-  const [selected, select] = useState<Section>('appearance'),
-    [query, search] = useState(''),
-    [key, setKey] = useState<string | undefined>();
-  const [status, notice] = useState(''),
-    [busy, working] = useState(false);
+  const [selected, select] = useState<Section>('appearance');
+  const [query, search] = useState('');
+  const [key, setKey] = useState<string | undefined>();
+  const [status, notice] = useState('');
+  const [busy, working] = useState(false);
   const [listDrafts, setListDrafts] = useState<Record<string, string>>({});
+  const [detectedPaths, setDetectedPaths] = useState<DetectedRuntimePaths>({});
+  const [storagePaths, setStoragePaths] = useState<Record<string, string>>({});
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
   const dialog = useRef<HTMLDialogElement>(null);
+
+  const canBrowseNative =
+    client.isTauriDesktop || Boolean(window.__TAURI_INTERNALS__?.invoke);
+
   useEffect(() => {
     const el = dialog.current!;
     el.showModal();
     return () => el.close();
   }, []);
+
+  useEffect(() => {
+    if (!client.isLive) return;
+    if (selected === 'storage' && Object.keys(storagePaths).length === 0) {
+      void client
+        .requestJson<{ key: string; path: string }[]>('/api/storage/stats')
+        .then((rows) => {
+          const map: Record<string, string> = {};
+          for (const r of rows) map[r.key] = r.path;
+          setStoragePaths(map);
+        })
+        .catch(() => {});
+    }
+  }, [client, selected, storagePaths]);
+
+  const handleDetectedPaths = useCallback((paths: DetectedRuntimePaths) => {
+    setDetectedPaths(paths);
+  }, []);
+
   function cancel() {
     preview(saved);
     close();
   }
+
   function update(id: SettingsSection, name: string, value: unknown) {
     let group = { ...settings[id], [name]: value };
     if (id === 'ai' && name === 'provider') {
@@ -290,34 +390,85 @@ export function SettingsModal({
     preview({ ...settings, [id]: group });
     notice('');
   }
+
   const action = async (fn: () => Promise<void>) => {
     working(true);
     notice('');
     try {
       await fn();
     } catch (e) {
-      notice(String(e));
+      notice(e instanceof Error ? e.message : String(e));
     } finally {
       working(false);
     }
   };
-  const needle = query.trim().toLowerCase(),
-    visible = sections
-      .map((s) => ({
-        ...s,
-        fields: s.fields.filter(
-          (f) =>
-            !needle ||
-            (s.title + f.label + f.key).toLowerCase().includes(needle)
-        ),
-      }))
-      .filter((s) => s.fields.length);
+
+  async function pickPath(kind: 'dir' | 'file', onPicked: (path: string) => void) {
+    const invoke = window.__TAURI_INTERNALS__?.invoke;
+    if (!invoke) {
+      notice('当前在浏览器模式运行，请直接粘贴本机路径或在桌面客户端中使用文件选择器');
+      return;
+    }
+    await action(async () => {
+      const cmd = kind === 'file' ? 'pick_executable_file' : 'pick_directory';
+      const picked = await invoke<string | null>(cmd);
+      if (picked) onPicked(picked);
+    });
+  }
+
+  async function checkUpdates() {
+    setCheckingUpdate(true);
+    setUpdateResult(null);
+    notice('');
+    try {
+      if (!client.isLive) {
+        throw Error('请先连接本地分析引擎后再检查更新');
+      }
+      const res = await client.requestJson<UpdateCheckResult>('/api/system/check-update');
+      setUpdateResult(res);
+    } catch (e) {
+      setUpdateResult({
+        currentVersion: '0.1.2',
+        hasUpdate: false,
+        error: e instanceof Error ? e.message : String(e),
+        repoUrl: GITHUB_REPO_URL,
+        releasesUrl: GITHUB_RELEASES_URL,
+      });
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }
+
+  const needle = query.trim().toLowerCase();
+  const visible = sections
+    .map((s) => ({
+      ...s,
+      fields: s.fields.filter(
+        (f) =>
+          !needle ||
+          (s.title + f.label + f.key).toLowerCase().includes(needle)
+      ),
+    }))
+    .filter((s) => s.fields.length);
   const showAboutNav =
-    !needle || '关于与安全声明版本协议合法免责aboutlicense'.includes(needle);
+    !needle || '关于与更新版本github检查更新releaseaboutupdate'.includes(needle);
   const isAbout = selected === 'about' && showAboutNav;
   const section = isAbout
     ? null
     : visible.find((s) => s.id === selected) || visible[0];
+
+  const detectedHintFor = (secId: SettingsSection, fieldKey: string): string | null => {
+    if (secId === 'runtime') {
+      if (fieldKey === 'sdkPath') return detectedPaths.sdkPath || null;
+      if (fieldKey === 'adbPath') return detectedPaths.adbPath || null;
+      if (fieldKey === 'sandboxDir') return detectedPaths.sandboxDir || null;
+    }
+    if (secId === 'storage') {
+      return storagePaths[fieldKey] || null;
+    }
+    return null;
+  };
+
   return (
     <dialog
       className="settings-modal"
@@ -371,7 +522,7 @@ export function SettingsModal({
               onClick={() => select('about')}
             >
               <Info size={16} />
-              关于与安全声明
+              关于与更新
             </button>
           )}
         </aside>
@@ -390,44 +541,184 @@ export function SettingsModal({
             <div className="about-pane">
               <h3>关于 MEGUMIN · 红魔解析工坊</h3>
               <div className="about-card">
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: 8,
+                  }}
+                >
                   <strong style={{ fontSize: 15 }}>MEGUMIN APK Analysis Workbench</strong>
-                  <span className="ui-badge gold">v0.1.1</span>
+                  <span className="ui-badge gold">v0.1.2</span>
                 </div>
                 <p style={{ margin: '8px 0 0', color: 'var(--dim)', lineHeight: 1.65 }}>
-                  面向移动安全研究与 Android 逆向工程的纯 Rust 原生全栈工作台，集成 Multi-DEX 反编译、ELF (.so) 汇编与 Rizin 伪 C 还原、HTTP/HTTPS 代理抓包、模拟器投屏与 MCP AI 协同引擎。
+                  开箱即用的纯 Rust 原生 Android 逆向与动态分析工作台：集成 Multi-DEX 反编译、ELF (.so) Rizin 伪 C 还原、系统级 CA 一键抓包、SNI HTTPS 解密、Frida 实时脚本执行、专属 Megumin-Lab 沙箱与 MCP AI 协同。
                 </p>
+
+                <div className="about-actions">
+                  <button
+                    type="button"
+                    className="command primary"
+                    disabled={checkingUpdate || !client.isLive}
+                    onClick={() => void checkUpdates()}
+                  >
+                    {checkingUpdate ? (
+                      <LoaderCircle size={14} className="spin" />
+                    ) : (
+                      <RefreshCw size={14} />
+                    )}
+                    {checkingUpdate ? '正在检查更新…' : '检查更新'}
+                  </button>
+                  <button
+                    type="button"
+                    className="command"
+                    onClick={() =>
+                      void action(() =>
+                        openExternalUrl(updateResult?.repoUrl || GITHUB_REPO_URL)
+                      )
+                    }
+                  >
+                    <Github size={14} /> GitHub 仓库 <ExternalLink size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    className="command"
+                    onClick={() =>
+                      void action(() =>
+                        openExternalUrl(updateResult?.releasesUrl || GITHUB_RELEASES_URL)
+                      )
+                    }
+                  >
+                    <Download size={14} /> 查看全部发行版 <ExternalLink size={12} />
+                  </button>
+                </div>
+
+                {updateResult && (
+                  <div
+                    className={`update-card ${
+                      updateResult.error
+                        ? 'error'
+                        : updateResult.hasUpdate
+                          ? 'available'
+                          : 'latest'
+                    }`}
+                  >
+                    {updateResult.error ? (
+                      <>
+                        <strong>检查更新失败</strong>
+                        <p>{updateResult.error}</p>
+                      </>
+                    ) : updateResult.hasUpdate ? (
+                      <>
+                        <div className="update-card-head">
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                            <Sparkles size={14} style={{ color: 'var(--accent)' }} />
+                            <strong>
+                              发现新版本：{updateResult.releaseName || `v${updateResult.latestVersion}`}
+                            </strong>
+                          </span>
+                          <span className="ui-badge gold">
+                            v{updateResult.currentVersion} → v{updateResult.latestVersion}
+                          </span>
+                        </div>
+                        {updateResult.notes && (
+                          <pre className="update-notes">{updateResult.notes.slice(0, 800)}</pre>
+                        )}
+                        <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+                          <button
+                            type="button"
+                            className="command primary"
+                            onClick={() =>
+                              void action(() =>
+                                openExternalUrl(
+                                  updateResult.releaseUrl || GITHUB_RELEASES_URL
+                                )
+                              )
+                            }
+                          >
+                            <Download size={13} /> 前往 GitHub 下载更新
+                          </button>
+                        </div>
+                      </>
+                    ) : (
+                      <div className="update-card-head">
+                        <strong>
+                          当前已是最新版本（v{updateResult.latestVersion || updateResult.currentVersion}）
+                        </strong>
+                        <span className="ui-badge ok">最新</span>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <div className="about-grid">
                   <div>
                     <small>静态解析内核</small>
-                    <b>Rust AXML / ARSC / Multi-DEX / Goblin + Rizin</b>
+                    <b>Rust AXML / ARSC / Multi-DEX / Goblin + Rizin 伪 C</b>
                   </div>
                   <div>
-                    <small>动态观测引擎</small>
-                    <b>ADB H.264/MJPEG 投屏 · 本机代理抓包 · Logcat / SQLite</b>
+                    <small>动态分析沙箱</small>
+                    <b>Megumin-Lab 一键启动 · H.264 投屏 · 系统级 CA + SNI HTTPS 抓包 · Frida 实时执行</b>
                   </div>
                   <div>
-                    <small>隐私与遥测</small>
-                    <b>100% 本地离线运行，零遥测上报，API 密钥本地 AES-GCM 加密</b>
+                    <small>本地隐私与开源</small>
+                    <b>100% 本地离线运行，零遥测上报，API 密钥本地 AES-GCM 加密 · GitHub 开源</b>
                   </div>
                 </div>
-              </div>
-
-              <div className="about-card notice">
-                <div style={{ display: 'flex', alignItems: 'center', gap: 7, marginBottom: 6 }}>
-                  <ShieldCheck size={15} style={{ color: 'var(--accent)' }} />
-                  <strong>合法授权使用与安全声明</strong>
-                </div>
-                <ul>
-                  <li>本工具仅面向自有应用研发调试、教学演示、CTF 竞赛及已获得明确书面授权的移动应用安全评估与合规测试场景。</li>
-                  <li>严禁将本工具用于未授权的系统入侵、破解盗版、绕过合法计费/认证机制或任何违反当地法律法规的活动。</li>
-                  <li>动态抓包、证书配置、模拟器调试及脚本分析功能均默认服务于受控测试环境，操作者须对自身测试行为与目标授权范围承担全部法律责任。</li>
-                </ul>
               </div>
             </div>
           ) : section ? (
             <>
               <h3>{section.title}</h3>
+              {section.id === 'runtime' && (
+                <>
+                  {runtime || (
+                    <EmulatorPanel
+                      onDetectedPaths={handleDetectedPaths}
+                      persist={async () => {
+                        await save(settings, key);
+                        onApplied();
+                      }}
+                    />
+                  )}
+                  <div className="runtime-divider">
+                    <strong>路径、性能与投屏配置</strong>
+                    {(detectedPaths.sdkPath ||
+                      detectedPaths.adbPath ||
+                      detectedPaths.sandboxDir) && (
+                      <button
+                        type="button"
+                        className="command"
+                        onClick={() => {
+                          preview({
+                            ...settings,
+                            runtime: {
+                              ...settings.runtime,
+                              sdkPath:
+                                settings.runtime.sdkPath ||
+                                detectedPaths.sdkPath ||
+                                '',
+                              adbPath:
+                                settings.runtime.adbPath ||
+                                detectedPaths.adbPath ||
+                                '',
+                              sandboxDir:
+                                settings.runtime.sandboxDir ||
+                                detectedPaths.sandboxDir ||
+                                '',
+                            },
+                          });
+                          notice('已自动填入本机探测到的路径，点击右下角“保存设置”生效');
+                        }}
+                      >
+                        <Sparkles size={13} /> 自动填入探测路径
+                      </button>
+                    )}
+                  </div>
+                </>
+              )}
               {section.fields.map((f) => {
                 const value = (
                   settings[section.id] as unknown as Record<string, unknown>
@@ -435,6 +726,8 @@ export function SettingsModal({
                 const fieldKey = `${section.id}.${f.key}`;
                 let control: ReactNode;
                 const change = (v: unknown) => update(section.id, f.key, v);
+                const hint = detectedHintFor(section.id, f.key);
+
                 if (f.key === 'apiKey')
                   control = (
                     <input
@@ -448,18 +741,68 @@ export function SettingsModal({
                       onChange={(e) => setKey(e.target.value)}
                     />
                   );
-                else if (section.id === 'storage')
-                  control = <div className="directory-field"><input aria-label={f.label} placeholder="跟随默认目录" value={String(value)} onChange={e=>change(e.target.value)}/>
-                    {client.isTauriDesktop && <button type="button" className="command" onClick={()=>void action(async()=>{
-                      const path=await window.__TAURI_INTERNALS__?.invoke?.<string|null>('pick_directory'); if(path)change(path);
-                    })}>浏览</button>}</div>;
-                else if (f.options)
+                else if (f.pathKind) {
+                  const strVal = String(value ?? '');
+                  control = (
+                    <div className="path-field-wrap">
+                      <div className="directory-field">
+                        <input
+                          aria-label={f.label}
+                          placeholder={
+                            hint
+                              ? `自动探测：${hint}`
+                              : f.placeholder || '留空跟随自动探测 / 默认目录'
+                          }
+                          value={strVal}
+                          onChange={(e) => change(e.target.value)}
+                        />
+                        {strVal && (
+                          <button
+                            type="button"
+                            className="command"
+                            title="清空并恢复自动探测"
+                            onClick={() => change('')}
+                          >
+                            清空
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="command"
+                          disabled={busy}
+                          title={
+                            canBrowseNative
+                              ? f.pathKind === 'file'
+                                ? '打开文件选择器'
+                                : '打开文件夹选择器'
+                              : '桌面客户端支持图形化选择，浏览器模式下请手动粘贴路径'
+                          }
+                          onClick={() => void pickPath(f.pathKind!, (p) => change(p))}
+                        >
+                          {f.pathKind === 'file' ? (
+                            <FileSearch size={13} />
+                          ) : (
+                            <FolderOpen size={13} />
+                          )}
+                          {f.pathKind === 'file' ? '选择文件' : '选择目录'}
+                        </button>
+                      </div>
+                      {hint && !strVal && (
+                        <small className="path-hint" title={hint}>
+                          当前自动使用：{hint}
+                        </small>
+                      )}
+                    </div>
+                  );
+                } else if (f.options)
                   control = (
                     <select
                       aria-label={f.label}
                       value={String(value ?? f.options[0][0])}
                       onChange={(e) =>
-                        change(f.numeric ? Number(e.target.value) : e.target.value)
+                        change(
+                          f.numeric ? Number(e.target.value) : e.target.value
+                        )
                       }
                     >
                       {f.options.map(([v, l]) => (
@@ -535,13 +878,68 @@ export function SettingsModal({
                   </label>
                 );
               })}
-              {section.id === 'appearance' && <button type="button" className="command" onClick={()=>{preview(saved);onWizard()}}>重新运行新手引导</button>}
-              {section.id === 'storage' && <div className="pane-controls"><button type="button" disabled={!client.isLive} className="command" onClick={()=>void action(async()=>{
-                const rows=await client.requestJson<{key:string;path:string;bytes:number;unreadable:number}[]>('/api/storage/stats');
-                notice(rows.map(r=>r.path+' · '+(r.bytes/1048576).toFixed(1)+' MiB'+(r.unreadable?'（部分目录不可读）':'')).join('\n'));
-              })}>查看已保存目录的占用</button><button type="button" disabled={!client.isLive} className="command" onClick={()=>void action(async()=>{
-                await client.requestJson('/api/storage/open',{method:'POST',body:JSON.stringify({key:'baseDir'})});
-              })}>打开已保存目录</button></div>}
+              {section.id === 'appearance' && (
+                <button
+                  type="button"
+                  className="command"
+                  onClick={() => {
+                    preview(saved);
+                    onWizard();
+                  }}
+                >
+                  重新运行新手引导
+                </button>
+              )}
+              {section.id === 'storage' && (
+                <div className="pane-controls">
+                  <button
+                    type="button"
+                    disabled={!client.isLive}
+                    className="command"
+                    onClick={() =>
+                      void action(async () => {
+                        const rows = await client.requestJson<
+                          {
+                            key: string;
+                            path: string;
+                            bytes: number;
+                            unreadable: number;
+                          }[]
+                        >('/api/storage/stats');
+                        notice(
+                          rows
+                            .map(
+                              (r) =>
+                                r.path +
+                                ' · ' +
+                                (r.bytes / 1048576).toFixed(1) +
+                                ' MiB' +
+                                (r.unreadable ? '（部分目录不可读）' : '')
+                            )
+                            .join('\n')
+                        );
+                      })
+                    }
+                  >
+                    查看已保存目录的占用
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!client.isLive}
+                    className="command"
+                    onClick={() =>
+                      void action(async () => {
+                        await client.requestJson('/api/storage/open', {
+                          method: 'POST',
+                          body: JSON.stringify({ key: 'baseDir' }),
+                        });
+                      })
+                    }
+                  >
+                    打开已保存目录
+                  </button>
+                </div>
+              )}
               {section.id === 'ai' && (
                 <button
                   type="button"
@@ -585,15 +983,6 @@ export function SettingsModal({
                   保存并重载插件
                 </button>
               )}
-              {section.id === 'runtime' &&
-                (runtime || (
-                  <EmulatorPanel
-                    persist={async () => {
-                      await save(settings, key);
-                      onApplied();
-                    }}
-                  />
-                ))}
             </>
           ) : (
             <p>没有匹配的设置项</p>

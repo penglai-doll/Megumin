@@ -98,6 +98,7 @@ type TrafficDiagnosis = {
   caSystemTrusted?: boolean | null;
   caUserTrusted?: boolean | null;
   emulatorHttpProxyActive?: boolean;
+  tunnelMitm?: boolean;
   emulatorHttpProxyHint?: string | null;
   nativeLibraries?: string[];
   issues?: string[];
@@ -478,6 +479,7 @@ export function DynamicWorkbench(p: Props) {
         deviceId: realDevice,
         workspaceId: p.workspaceId || undefined,
         startProxy: withProxy,
+        autoSetup: true,
       }),
     });
     p.refresh();
@@ -823,23 +825,26 @@ export function DynamicWorkbench(p: Props) {
                   type="button"
                   className="ui-btn sm primary"
                   disabled={busy || !p.selectedDevice || p.selectedDevice.startsWith('sim-')}
-                  title="将抓包 CA 证书推送到当前 Android 设备并引导导入"
+                  title="自动将抓包 CA 安装为系统级证书（非 Root 设备自动回退用户导入）"
                   onClick={() =>
                     void run(async () => {
-                      const r = await invoke<{ message?: string; copied?: string }>(
+                      const r = await invoke<{ message?: string; copied?: string; installedSystem?: boolean }>(
                         'traffic.install_ca_device',
                         { deviceId: p.selectedDevice }
                       );
                       setStatusBanner(
                         r.message ||
-                          (r.copied
-                            ? `CA 证书已推送至 ${r.copied}，请在设备安全设置中完成安装。`
-                            : 'CA 证书已导入设备。')
+                          (r.installedSystem
+                            ? '系统级 CA 证书已安装就绪，HTTPS 明文抓包立即生效。'
+                            : r.copied
+                              ? `CA 证书已推送至 ${r.copied}，请在设备安全设置中完成安装。`
+                              : 'CA 证书已导入设备。')
                       );
+                      await runDiagnosis();
                     })
                   }
                 >
-                  <ShieldCheck size={12} /> 导入 CA 到设备
+                  <ShieldCheck size={12} /> 安装系统 CA
                 </button>
                 <button
                   type="button"
@@ -972,9 +977,14 @@ export function DynamicWorkbench(p: Props) {
                   {(tunnelPort || diagnosis.emulatorHttpProxyActive) && (
                     <span
                       className="doctor-pill ok"
-                      title="QEMU -http-proxy 隧道仅用于记录 TCP/CONNECT 目标连接与结果，不做 HTTPS 明文解密"
+                      title={
+                        diagnosis.tunnelMitm !== false
+                          ? 'QEMU 透明隧道已启用 SNI HTTPS 解密，可捕获原生库 / Flutter / Rust / 绕过系统代理的应用流量'
+                          : 'QEMU -http-proxy TCP 透传隧道已启用'
+                      }
                     >
-                      模拟器 TCP 隧道{tunnelPort ? ` :${tunnelPort}` : '已启用'}
+                      {diagnosis.tunnelMitm !== false ? 'SNI HTTPS 隧道' : '模拟器 TCP 隧道'}
+                      {tunnelPort ? ` :${tunnelPort}` : '已启用'}
                     </span>
                   )}
                   {diagnosis.issues && diagnosis.issues.length > 0 && (
@@ -1144,8 +1154,8 @@ export function DynamicWorkbench(p: Props) {
                     : '一键启动内置本机代理并自动通过 ADB 配置设备 HTTP 代理，实时查看请求报文、JSON/Protobuf 解码与调用源码定位。'}
                 </p>
                 <div className="ui-steps">
-                  <span><b>1</b> 点击“开启抓包”（保持顶部“自动配代理”开启即可自动配置 adb reverse 与设备代理）</span>
-                  <span><b>2</b> 如需抓包 HTTPS 流量，点击右上角“导入 CA 到设备”并在设备安全设置中信任证书</span>
+                  <span><b>1</b> 点击“开启抓包”（自动配置 adb reverse 与设备代理，专属沙箱同步启用 SNI HTTPS 解密隧道）</span>
+                  <span><b>2</b> 点击右上角“安装系统 CA”自动写入系统证书库（零手动操作，所有应用 HTTPS 抓包即刻生效）</span>
                   <span><b>3</b> 点击任意捕获请求即可检查报文、复制 cURL、重放或定位 Java 调用源码</span>
                 </div>
                 {!port && (
@@ -1556,10 +1566,10 @@ export function DynamicWorkbench(p: Props) {
             type="button"
             className="ui-btn sm primary"
             disabled={busy || !p.selectedDevice || p.selectedDevice.startsWith('sim-')}
-            title="一键检查并准备测试设备分析环境（CA 证书导入、调试组件与状态核检）"
+            title="一键自动配齐分析环境（ADB Root、系统级 CA 证书、Frida Server 与 27042 端口转发）"
             onClick={() => void run(runSetupSandbox)}
           >
-            <Wrench size={12} /> 一键准备环境
+            <Wrench size={12} /> 一键配齐环境
           </button>
 
           {setupResult && (
@@ -1591,7 +1601,7 @@ export function DynamicWorkbench(p: Props) {
                         <div style={{ fontSize: 11.5, fontWeight: 600 }}>
                           {s.label}{' '}
                           <span className={`ui-badge ${s.ok ? 'ok' : s.skipped ? '' : 'warn'}`}>
-                            {s.ok ? '就绪' : s.skipped ? '跳过' : '需手动'}
+                            {s.ok ? '已就绪' : s.skipped ? '跳过' : '未完成'}
                           </span>
                         </div>
                         {s.detail && (

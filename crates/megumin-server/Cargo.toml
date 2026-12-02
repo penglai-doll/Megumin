@@ -28,6 +28,8 @@ futures-util.workspace = true
 include_dir = "0.7"
 mime_guess = "2"
 tempfile = "3"
+reqwest.workspace = true
+semver = "1"
 
 [features]
 frida-native = ["megumin-dynamic/frida-native"]
@@ -36,7 +38,6 @@ wasm-runtime = ["megumin-wasm-host/wasm-runtime"]
 [dev-dependencies]
 rust-entropy-scanner = {path="../../examples/plugins/rust-entropy-scanner"}
 zip.workspace = true
-reqwest.workspace = true
 tokio-tungstenite = "0.28"
 sha1 = "0.10"
 adler2 = "2"

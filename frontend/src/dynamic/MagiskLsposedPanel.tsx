@@ -5,6 +5,7 @@ import {
   HardDriveDownload,
   Info,
   Layers,
+  Play,
   RefreshCw,
   RotateCcw,
   Save,
@@ -190,22 +191,26 @@ export function MagiskLsposedPanel({
     }
   }
 
-  async function manageFrida(action: 'status' | 'stop') {
+  async function manageFrida(action: 'start' | 'status' | 'stop') {
     setBusy(true);
     setErr('');
     setInfo('');
     try {
-      const r = await call<{ running?: boolean; pid?: string }>(
+      const r = await call<{ running?: boolean; pid?: string; forwarded?: boolean }>(
         'framework.manage_frida_server',
         { deviceId: device, action }
       );
       if (action === 'stop') {
         setInfo('已发送停止信号，frida-server 已停止运行');
+      } else if (action === 'start') {
+        setInfo(
+          `frida-server 已启动（PID ${r.pid || '?'}，27042 端口${r.forwarded ? '已转发' : '待转发'}）`
+        );
       } else {
         setInfo(
           r.running
             ? `检测到 frida-server 正在运行（PID ${r.pid}）`
-            : '当前设备未运行 frida-server，可在已配置沙箱中启动后点击查询状态'
+            : '当前设备未运行 frida-server，可点击“启动 frida-server”立即开启'
         );
       }
       await refresh('status');
@@ -400,7 +405,7 @@ export function MagiskLsposedPanel({
                         disabled={busy}
                         onClick={() => void provisionComponent('ca')}
                       >
-                        导入 CA 证书
+                        自动安装系统 CA
                       </button>
                       <button
                         type="button"
@@ -408,7 +413,7 @@ export function MagiskLsposedPanel({
                         disabled={busy}
                         onClick={() => void provisionComponent('frida')}
                       >
-                        部署随包 Frida
+                        部署并启动 Frida
                       </button>
                       <button
                         type="button"
@@ -464,15 +469,23 @@ export function MagiskLsposedPanel({
                     disabled={busy}
                     onClick={() => void runSandboxSetup()}
                   >
-                    <Wrench size={12} /> 一键准备分析环境
+                    <Wrench size={12} /> 一键配齐环境 (Root + 系统 CA + Frida)
                   </button>
                   <button
                     type="button"
                     className="ui-btn sm primary"
+                    disabled={busy || Boolean(status?.fridaPid)}
+                    onClick={() => void manageFrida('start')}
+                  >
+                    <Play size={11} /> 启动 frida-server
+                  </button>
+                  <button
+                    type="button"
+                    className="ui-btn sm"
                     disabled={busy}
                     onClick={() => void manageFrida('status')}
                   >
-                    <RefreshCw size={12} /> 查询 frida-server 状态
+                    <RefreshCw size={12} /> 刷新状态
                   </button>
                   <button
                     type="button"
@@ -498,7 +511,7 @@ export function MagiskLsposedPanel({
                         <div style={{ minWidth: 0 }}>
                           <span style={{ fontWeight: 600 }}>{s.label}</span>{' '}
                           <span className={`ui-badge ${s.ok ? 'ok' : s.skipped ? '' : 'warn'}`}>
-                            {s.ok ? '就绪' : s.skipped ? '跳过' : '待手动'}
+                            {s.ok ? '已就绪' : s.skipped ? '跳过' : '未完成'}
                           </span>
                           {s.detail && (
                             <small style={{ color: 'var(--dim)', display: 'block', marginTop: 2 }}>

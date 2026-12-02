@@ -89,6 +89,81 @@ impl AdbClient {
             .lines()
             .any(|l| l.split_whitespace().eq([device, "tcp:27042", "tcp:27042"])))
     }
+    pub async fn forward_tcp(&self, device: &str, local_port: u16, remote_port: u16) -> Result<()> {
+        ensure!(
+            !device.is_empty() && device.len() < 256 && !device.chars().any(char::is_control),
+            "无效设备序列号"
+        );
+        let mut s = self
+            .service(
+                None,
+                &format!("host-serial:{device}:forward:tcp:{local_port};tcp:{remote_port}"),
+            )
+            .await?;
+        let mut status = [0; 4];
+        timeout(Duration::from_secs(3), s.read_exact(&mut status)).await??;
+        match &status {
+            b"OKAY" => Ok(()),
+            b"FAIL" => bail!(
+                "ADB forward: {}",
+                String::from_utf8_lossy(&packet(&mut s).await?)
+            ),
+            _ => bail!(
+                "ADB forward rejected: {}",
+                String::from_utf8_lossy(&status)
+            ),
+        }
+    }
+    pub async fn is_root(&self, device: &str) -> bool {
+        self.shell(device, "shell:id -u")
+            .await
+            .is_ok_and(|u| u.trim() == "0")
+    }
+    pub async fn root_device(&self, device: &str) -> Result<bool> {
+        if self.is_root(device).await {
+            return Ok(true);
+        }
+        let debuggable = self
+            .shell(device, "shell:getprop ro.debuggable")
+            .await
+            .unwrap_or_default();
+        if debuggable.trim() != "1" {
+            return Ok(false);
+        }
+        let _ = self.service(Some(device), "root:").await;
+        for _ in 0..20 {
+            if self.is_root(device).await {
+                return Ok(true);
+            }
+            if let Some(port) = device
+                .strip_prefix("emulator-")
+                .and_then(|s| s.parse::<u16>().ok())
+            {
+                let _ = self.register_emulator(port).await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        Ok(self.is_root(device).await)
+    }
+    pub async fn shell_root(&self, device: &str, command: &str) -> Result<String> {
+        if self.is_root(device).await {
+            return self.shell(device, &format!("shell:{command}")).await;
+        }
+        if self
+            .shell(device, "shell:su -c 'id -u'")
+            .await
+            .is_ok_and(|u| u.trim() == "0")
+        {
+            let quoted = command.replace('\'', "'\"'\"'");
+            return self
+                .shell(device, &format!("shell:su -c '{quoted}'"))
+                .await;
+        }
+        if self.root_device(device).await.unwrap_or(false) {
+            return self.shell(device, &format!("shell:{command}")).await;
+        }
+        bail!("当前设备未获得 Root 权限")
+    }
     pub async fn proxy_state(
         &self,
         device: &str,

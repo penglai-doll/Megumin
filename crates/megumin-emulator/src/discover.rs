@@ -211,7 +211,21 @@ pub async fn detect(c: &ToolContext) -> Value {
         Ok(v) => (v, None),
         Err(e) => (vec![], Some(e.to_string())),
     };
-    json!({"profiles":profiles,"endpoints":ports,"devices":devices,"adbError":adb_error,"sdk":sdk(c,false),"bundled":bundle(c).is_some()})
+    let detected_sdk = sdk(c, false);
+    let detected_adb = adb(c).ok();
+    let detected_sandbox = bundle(c);
+    json!({
+        "profiles": profiles,
+        "endpoints": ports,
+        "devices": devices,
+        "adbError": adb_error,
+        "sdk": detected_sdk,
+        "sdkPath": detected_sdk,
+        "adbPath": detected_adb,
+        "sandboxDir": detected_sandbox,
+        "avdHomes": avd_dirs(),
+        "bundled": detected_sandbox.is_some()
+    })
 }
 pub fn command(bin: &Path) -> Command {
     let mut cmd = Command::new(bin);

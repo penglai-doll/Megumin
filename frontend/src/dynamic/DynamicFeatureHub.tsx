@@ -71,8 +71,8 @@ export function DynamicFeatureHub({
         </div>
         <div className="quickstart-hero-sub">
           {hasRealDevice
-            ? `当前已连接 ${device}${pkg ? `，目标应用 ${pkg}` : ''}。点击下方按钮可立即开启抓包并核检设备 CA 与 Frida 状态，无需手输 ADB 命令。`
-            : '点击下方按钮将自动后台启动项目专属 Megumin-Lab 沙箱（如未部署则使用本机 AVD）、安装当前 APK 并联动抓包端口，左侧直接显示可触控屏幕。'}
+            ? `当前已连接 ${device}${pkg ? `，目标应用 ${pkg}` : ''}。点击下方按钮可自动配齐 Root、系统级 CA 与 Frida 并开启抓包，零基础直接上手。`
+            : '点击下方按钮将自动后台启动 Megumin-Lab 沙箱、自动安装系统级 CA 与启动 Frida Server、安装当前 APK 并开启 SNI HTTPS 抓包，左侧直接显示可触控屏幕。'}
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           {onQuickStart && (
@@ -111,7 +111,7 @@ export function DynamicFeatureHub({
               disabled={busy}
               onClick={onSetupEnv}
             >
-              <ShieldCheck size={12} /> 一键核检环境与 CA
+              <ShieldCheck size={12} /> 一键配齐环境 (CA + Frida)
             </button>
           )}
         </div>

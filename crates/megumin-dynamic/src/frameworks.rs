@@ -31,6 +31,51 @@ pub async fn host_frida() -> (Option<std::path::PathBuf>, Option<String>) {
     (path, version)
 }
 pub const FRIDA_STAGED_QUERY: &str = "if test -f /data/local/tmp/megumin-frida-server || test -f /data/local/tmp/frida-server || command -v frida-server >/dev/null; then echo yes; else echo no; fi";
+
+pub async fn locate_frida_binary(adb: &AdbClient, device: &str) -> Result<Option<String>> {
+    let out = adb
+        .shell(
+            device,
+            "shell:for p in /data/local/tmp/megumin-frida-server /data/local/tmp/frida-server /data/adb/frida-server; do if test -f \"$p\"; then echo \"$p\"; exit 0; fi; done; command -v frida-server 2>/dev/null || true",
+        )
+        .await?;
+    Ok(out.lines().next().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+}
+
+pub async fn start_frida_server(adb: &AdbClient, device: &str) -> Result<(String, bool)> {
+    let mut pid = adb.shell(device, FRIDA_PID_QUERY).await.unwrap_or_default();
+    if !pid.trim().is_empty() {
+        let forwarded = adb.forward_tcp(device, 27042, 27042).await.is_ok();
+        return Ok((pid.trim().to_owned(), forwarded));
+    }
+    let _ = adb.root_device(device).await;
+    let bin = locate_frida_binary(adb, device)
+        .await?
+        .context("设备未找到 frida-server 二进制，请先点击“一键准备分析环境”自动部署随包 frida-server")?;
+    ensure!(
+        bin.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b)),
+        "无效 frida-server 路径"
+    );
+    let start_cmd = format!(
+        "chmod 0755 {bin} && (setsid {bin} -l 0.0.0.0:27042 </dev/null >/dev/null 2>&1 &); sleep 0.3"
+    );
+    admin(adb, device, &start_cmd).await?;
+    for _ in 0..16 {
+        pid = adb.shell(device, FRIDA_PID_QUERY).await.unwrap_or_default();
+        if !pid.trim().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    ensure!(
+        !pid.trim().is_empty(),
+        "frida-server 启动后未检测到存活进程，请确认二进制 ABI 与设备架构一致"
+    );
+    let forwarded = adb.forward_tcp(device, 27042, 27042).await.is_ok();
+    Ok((pid.trim().to_owned(), forwarded))
+}
+#[allow(dead_code)]
 pub(crate) async fn script_warning(adb: &AdbClient, device: &str) -> &'static str {
     let Ok(output) = adb.shell(device, FRIDA_PID_QUERY).await else {
         return "无法读取设备 Frida 服务状态。当前会话仅启用选中的遥测探针，自定义脚本未执行。";
@@ -113,10 +158,10 @@ impl MeguminPlugin for Frameworks {
             tool(
                 ID,
                 "framework.manage_frida_server",
-                "查询或停止已有的 frida-server",
+                "启动、查询或停止设备上的 frida-server 并配置 27042 转发",
                 "dynamic",
                 "DynamicInstrument",
-                json!({"deviceId":s,"action":{"type":"string","enum":["status","stop"]}}),
+                json!({"deviceId":s,"action":{"type":"string","enum":["status","start","stop"]}}),
                 &["deviceId", "action"],
             ),
         ]);
@@ -171,9 +216,13 @@ impl MeguminPlugin for Frameworks {
             "framework.manage_frida_server" => {
                 let action = string_arg(&a, "action")?;
                 ensure!(
-                    matches!(action, "status" | "stop"),
-                    "支持状态查询与停止已运行的服务"
+                    matches!(action, "status" | "start" | "stop"),
+                    "支持 start、status 与 stop 操作"
                 );
+                if action == "start" {
+                    let (pid, forwarded) = start_frida_server(&adb, device).await?;
+                    return Ok(json!({"running":true,"pid":pid,"forwarded":forwarded}));
+                }
                 let status = || adb.shell(device, FRIDA_PID_QUERY);
                 let mut pid = status().await?;
                 if action == "stop" && !pid.trim().is_empty() {
@@ -189,7 +238,8 @@ impl MeguminPlugin for Frameworks {
                     }
                     ensure!(pid.trim().is_empty(), "服务仍在运行");
                 }
-                return Ok(json!({"running":!pid.trim().is_empty(),"pid":pid.trim()}));
+                let forwarded = adb.forward_27042(device).await.unwrap_or(false);
+                return Ok(json!({"running":!pid.trim().is_empty(),"pid":pid.trim(),"forwarded":forwarded}));
             }
             _ => {}
         }
@@ -201,9 +251,15 @@ impl MeguminPlugin for Frameworks {
                 adb.shell(device, FRIDA_PID_QUERY)
             )?;
             let staged_cmd = format!("shell:{FRIDA_STAGED_QUERY}");
-            let ((path,version), staged, forward) = tokio::join!(host_frida(), adb.shell(device,&staged_cmd), adb.forward_27042(device));
+            let ((path,version), py_frida, staged, forward) = tokio::join!(
+                host_frida(),
+                crate::frida_runner::find_frida_python(),
+                adb.shell(device,&staged_cmd),
+                adb.forward_27042(device)
+            );
+            let effective_ver = version.or_else(|| py_frida.as_ref().map(|(_, v)| v.clone()));
             return Ok(
-                json!({"hostFridaPath":path,"hostFridaVersion":version,"fridaBinaryStaged":staged.ok().map(|s|s.trim()=="yes"),"adbForward27042":forward.ok(),"customJsExecution":false,"magisk":magisk.trim(),"nativeBridge":zygisk.trim(),"lsposedPid":lsposed.trim(),"fridaPid":frida.trim()}),
+                json!({"hostFridaPath":path.or_else(|| py_frida.as_ref().map(|(p, _)| p.clone())),"hostFridaVersion":effective_ver,"fridaBinaryStaged":staged.ok().map(|s|s.trim()=="yes"),"adbForward27042":forward.ok(),"customJsExecution":py_frida.is_some(),"magisk":magisk.trim(),"nativeBridge":zygisk.trim(),"lsposedPid":lsposed.trim(),"fridaPid":frida.trim()}),
             );
         }
         if id == "frameworks.logs" {

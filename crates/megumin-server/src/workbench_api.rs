@@ -1,5 +1,130 @@
 use super::*;
 use std::collections::HashMap;
+
+const REPO: &str = "https://github.com/penglai-doll/Megumin";
+const RELEASES: &str = "https://github.com/penglai-doll/Megumin/releases";
+const UPDATE_API: &str = "https://api.github.com/repos/penglai-doll/Megumin/releases/latest";
+
+#[derive(serde::Deserialize)]
+struct GithubRelease {
+    tag_name: String,
+    html_url: String,
+    name: Option<String>,
+    published_at: Option<String>,
+    body: Option<String>,
+}
+
+fn release_version(tag: &str) -> Result<semver::Version> {
+    Ok(semver::Version::parse(
+        tag.strip_prefix('v').unwrap_or(tag),
+    )?)
+}
+
+async fn update_from(endpoint: &str, current: &str, client: reqwest::ClientBuilder) -> Json<Value> {
+    let fetch = async {
+        let release = client
+            .user_agent(format!("MEGUMIN/{current}"))
+            .timeout(std::time::Duration::from_secs(10))
+            .build()?
+            .get(endpoint)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<GithubRelease>()
+            .await?;
+        let latest = release_version(&release.tag_name)?;
+        Ok::<_, anyhow::Error>(json!({
+            "currentVersion": current,
+            "latestVersion": latest.to_string(),
+            "hasUpdate": latest.cmp_precedence(&release_version(current)?).is_gt(),
+            "releaseName": release.name.unwrap_or(release.tag_name),
+            "releaseUrl": release.html_url,
+            "publishedAt": release.published_at,
+            "notes": release.body.unwrap_or_default(),
+            "repoUrl": REPO, "releasesUrl": RELEASES,
+        }))
+    };
+    Json(fetch.await.unwrap_or_else(|e| {
+        json!({
+            "currentVersion": current, "hasUpdate": false,
+            "error": format!("无法连接 GitHub 检查更新：{e:#}"),
+            "repoUrl": REPO, "releasesUrl": RELEASES,
+        })
+    }))
+}
+
+async fn check_update() -> Json<Value> {
+    let url = std::env::var("MEGUMIN_UPDATE_URL").unwrap_or_else(|_| UPDATE_API.into());
+    update_from(&url, env!("CARGO_PKG_VERSION"), reqwest::Client::builder()).await
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    #[test]
+    fn compares_release_precedence_numerically() -> Result<()> {
+        for (latest, current, newer) in [
+            ("v0.1.2", "0.1.1", true),
+            ("0.9.0", "0.10.0", false),
+            ("v1.0.0-rc.10", "1.0.0-rc.2", true),
+            ("1.0.0-rc.1", "1.0.0", false),
+            ("1.0.0+other", "1.0.0+build", false),
+        ] {
+            assert_eq!(
+                release_version(latest)?
+                    .cmp_precedence(&release_version(current)?)
+                    .is_gt(),
+                newer
+            );
+        }
+        assert!(release_version("latest").is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn checks_mock_release_and_reports_http_failures() -> Result<()> {
+        let _harness = Harness::with_config(
+            AiConfig {
+                provider: "custom".into(),
+                base_url: String::new(),
+                model: String::new(),
+                max_tool_rounds: 1,
+                has_api_key: false,
+            },
+            None,
+        )?;
+        let mock = Router::new()
+            .route("/latest", get(|headers: axum::http::HeaderMap| async move {
+                assert_eq!(headers["user-agent"], "MEGUMIN/0.1.1");
+                Json(json!({"tag_name":"v0.1.2","name":"MEGUMIN v0.1.2","html_url":"https://example.com/r",
+                    "published_at":"2026-12-01T00:00:00Z","body":"notes"}))
+            }))
+            .route("/unavailable", get(|| async { StatusCode::SERVICE_UNAVAILABLE }));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(axum::serve(listener, mock).into_future());
+        let endpoint = format!("http://{addr}/latest");
+        let direct = || reqwest::Client::builder().no_proxy();
+        let result = update_from(&endpoint, "0.1.1", direct()).await.0;
+        assert_eq!(
+            result,
+            json!({
+                "currentVersion":"0.1.1","latestVersion":"0.1.2","hasUpdate":true,
+                "releaseName":"MEGUMIN v0.1.2","releaseUrl":"https://example.com/r",
+                "publishedAt":"2026-12-01T00:00:00Z","notes":"notes","repoUrl":REPO,"releasesUrl":RELEASES,
+            })
+        );
+        let offline = update_from(&format!("http://{addr}/unavailable"), "0.1.1", direct())
+            .await
+            .0;
+        assert_eq!(offline["currentVersion"], "0.1.1");
+        assert_eq!(offline["hasUpdate"], false);
+        assert!(offline["error"].as_str().unwrap().contains("503"));
+        server.abort();
+        Ok(())
+    }
+}
 fn query(s: &App, id: &str, q: HashMap<String, String>) -> Result<Value> {
     let tool = s
         .kernel
@@ -67,6 +192,7 @@ pub(super) fn routes(mut app: Router<App>) -> Router<App> {
         );
     }
     app = app
+        .route("/api/system/check-update", get(check_update))
         .route(
             "/api/traffic/ca",
             get(|State(s): State<App>| async move {

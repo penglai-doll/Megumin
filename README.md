@@ -1,6 +1,6 @@
 # MEGUMIN (惠惠) — All-in-One Rust APK Analysis Workbench
 
-[![Release](https://img.shields.io/badge/release-v0.1.1-crimson)](https://github.com/penglai-doll/Megumin/releases/tag/v0.1.1)
+[![Release](https://img.shields.io/badge/release-v0.1.2-crimson)](https://github.com/penglai-doll/Megumin/releases/tag/v0.1.2)
 [![Rust](https://img.shields.io/badge/Rust-2024%20Edition-orange)](#从源码构建)
 [![Tauri v2](https://img.shields.io/badge/Desktop-Tauri%20v2-24C8DB)](#下载与安装)
 [![MCP](https://img.shields.io/badge/MCP-82%20Unified%20Tools-9d6bff)](#ai-助手与-mcp-协议)
@@ -24,8 +24,9 @@
 ### 2. 动态分析工作台与模拟器投屏
 - **低延迟投屏与直连键鼠控制**：支持 `H.264`（WebCodecs 硬解）/ `MJPEG` / `PNG` 三引擎自适应切换，按设备物理分辨率精确换算触控坐标；点击投屏画面即可直接使用电脑键盘打字、退格、回车、方向键与 `Ctrl+V` 粘贴。
 - **模拟器性能调优**：在 **系统设置 → 模拟器与运行环境** 内置 CPU 核心数、内存容量、GPU 渲染模式（`auto` / `angle_indirect` / `host` / `swiftshader_indirect`）、投屏分辨率上限与码率配置，启动 AVD 时自动生效。
-- **本机 HTTP/HTTPS/WebSocket 抓包**：内嵌回环代理（支持 `adb reverse` 与设备代理自动配置/恢复），默认捕获全部经代理流量，支持域名树聚类、JSON/Hex/Protobuf 报文检查、cURL 复制、只读重放、HAR 导出及 CA 证书推送至设备引导导入。
-- **系统监控与开发工具**：集成交互式 ADB Shell 终端（`xterm.js`，支持 `Ctrl+C`）、结构化 Logcat（堆栈点击跳源码）、沙箱存储/SharedPreferences/SQLite（设备无 `sqlite3` 时自动主机侧 `rusqlite` 只读查询）、内存模块映射（含非调试包 DEX 类索引回退）、Magisk/LSPosed 框架状态与时间线联动。
+- **一键零配置动态分析沙箱**：内置专属 `Megumin-Lab` 沙箱自动探测与一键配齐（自动启用 ADB Root、通过内存 `tmpfs` 自动安装系统级 CA 证书、自动部署并启动 `frida-server` 与 `27042` 端口转发、自动保存 `Megumin-Ready` 快速启动快照），零基础也可开箱即用。
+- **本机 HTTP/HTTPS/WebSocket 与 SNI 透明隧道抓包**：内嵌回环代理与 QEMU `-http-proxy` SNI-aware HTTPS MITM 隧道，不仅自动配置 `adb reverse` 与设备系统代理，还可直接解密原生库 / Flutter / Rust 等绕过系统代理的应用 HTTPS/WSS 流量；支持域名树聚类、JSON/Hex/Protobuf 报文检查、cURL 复制、只读重放与 HAR 导出。
+- **Frida 实时脚本执行与系统监控**：支持在工作台直接编辑并注入运行 Frida JavaScript（Attach / Spawn 双模式），实时回传 `send()` 与 `console.log()` 到事件流；集成交互式 ADB Shell 终端（`xterm.js`）、结构化 Logcat（堆栈点击跳源码）、沙箱存储/SharedPreferences/SQLite（支持 Root 自动回退读取非调试包与主机侧 `rusqlite` 只读查询）、内存模块映射及 Magisk/LSPosed 框架管理。
 
 ### 3. 插件化架构与双向 AI / MCP 生态
 - **Grimoire 三层插件体系**：统一 `ToolDescriptor` 一次注册即可同时暴露给 **GUI / 内置 AI / MCP Server / CLI**，支持内置 Rust 插件、WASM 沙箱插件（`wasmtime`）与热重载声明式 Rule/Skill/Probe 包。
@@ -36,11 +37,11 @@
 
 ## 下载与安装
 
-前往 [**GitHub Releases (v0.1.1)**](https://github.com/penglai-doll/Megumin/releases/tag/v0.1.1) 下载 Windows x64 安装包或便携版（内置 Rizin + `rz-ghidra` 引擎与独立 CLI）：
+前往 [**GitHub Releases (v0.1.2)**](https://github.com/penglai-doll/Megumin/releases/tag/v0.1.2) 下载 Windows x64 安装包或便携版（内置 Rizin + `rz-ghidra` 引擎与独立 CLI）：
 
-- `Megumin_0.1.1_x64-lite-setup.exe` — Windows NSIS 安装程序（推荐）
-- `Megumin_0.1.1_x64-lite-setup.msi` — Windows MSI 安装包
-- `Megumin_0.1.1_x64-lite-portable.7z` — 免安装便携版（解压后运行 `Megumin.exe`）
+- `Megumin_0.1.2_x64-lite-setup.exe` — Windows NSIS 安装程序（推荐）
+- `Megumin_0.1.2_x64-lite-setup.msi` — Windows MSI 安装包
+- `Megumin_0.1.2_x64-lite-portable.7z` — 免安装便携版（解压后运行 `Megumin.exe`）
 - `SHA256SUMS.txt` — 发布包 SHA-256 校验清单
 
 > **提示**：Lite 版直接复用本机已安装的 Android Studio 模拟器或 USB 调试设备。如需制作完全离线的 Android 沙箱便携目录，可使用仓库内置的 [`scripts/prepare-sandbox.py`](scripts/prepare-sandbox.py) 从官方源校验组装，再通过 `scripts/build-windows-exe.ps1 -Profile full -SandboxDir <目录>` 打包。
@@ -70,7 +71,7 @@ cargo run --locked -p megumin-cli -- serve
 cargo run --locked -p megumin-cli -- explosion sample.apk --json
 cargo run --locked -p megumin-cli -- mcp --stdio --apk sample.apk
 
-# 4. 运行全量 Rust 单元与协议集成测试（53 项）
+# 4. 运行全量 Rust 单元与协议集成测试（72 项）
 cargo test --locked --workspace
 ```
 

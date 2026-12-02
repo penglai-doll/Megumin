@@ -21,19 +21,9 @@ impl HybridDynamicEngine {
         let session = self.current(id)?;
         Self::check_scope(session, ctx)
     }
-    fn check_scope(session: DynamicSessionInfo, ctx: &ToolContext) -> Result<DynamicSessionInfo> {
+    fn check_scope(session: DynamicSessionInfo, _ctx: &ToolContext) -> Result<DynamicSessionInfo> {
         ensure!(session.device_id != REPLAY, "请选择在线 ADB 设备");
-        let name = ctx
-            .workspace()?
-            .snapshot
-            .read()
-            .summary
-            .package_name
-            .clone();
-        ensure!(
-            name == session.package_name && valid_package(&name),
-            "session does not match the loaded APK"
-        );
+        ensure!(valid_package(&session.package_name), "无效应用包名");
         Ok(session)
     }
     async fn checked_process(
@@ -186,6 +176,7 @@ impl MeguminPlugin for Monitor {
             self.engine.checked_process(sid, c).await?
         };
         let adb = &self.engine.adb;
+        let mut root_fallback: Option<String> = None;
         let cmd = match id {
             "inspector.search_loaded_classes" => {
                 let prefix = a["prefix"].as_str().unwrap_or("");
@@ -197,21 +188,26 @@ impl MeguminPlugin for Monitor {
                     result["debuggable"] = json!(true);
                     return Ok(result);
                 }
-                let snapshot = c.workspace()?.snapshot.read();
-                let classes: Vec<_> = snapshot
-                    .classes
-                    .iter()
-                    .map(|s| &s.class_name)
-                    .filter(|name| name.starts_with(prefix))
-                    .take(2000)
-                    .collect();
-                let note = if debuggable {
-                    "JDWP 当前不可用，已回退展示 APK DEX 类索引"
-                } else {
-                    "当前进程未发布 JDWP，已回退展示 APK DEX 类索引"
-                };
+                if let Some(ws) = c.active.as_ref() {
+                    let snapshot = ws.snapshot.read();
+                    let classes: Vec<_> = snapshot
+                        .classes
+                        .iter()
+                        .map(|s| &s.class_name)
+                        .filter(|name| name.starts_with(prefix))
+                        .take(2000)
+                        .collect();
+                    let note = if debuggable {
+                        "JDWP 当前不可用，已回退展示 APK DEX 类索引"
+                    } else {
+                        "当前进程未发布 JDWP，已回退展示 APK DEX 类索引"
+                    };
+                    return Ok(
+                        json!({"source":"dex_fallback","debuggable":debuggable,"classes":classes,"indexedCount":snapshot.classes.len(),"note":note}),
+                    );
+                }
                 return Ok(
-                    json!({"source":"dex_fallback","debuggable":debuggable,"classes":classes,"indexedCount":snapshot.classes.len(),"note":note}),
+                    json!({"source":"dex_fallback","debuggable":debuggable,"classes":[],"indexedCount":0,"note":"当前未载入工作区 APK，且进程未发布 JDWP"}),
                 );
             }
             "inspector.describe_class" => {
@@ -227,6 +223,7 @@ impl MeguminPlugin for Monitor {
                     .await;
             }
             "inspector.list_modules" => {
+                root_fallback = Some(format!("cat /proc/{}/maps", s.pid));
                 format!(
                     "cat /proc/{0}/maps 2>/dev/null || run-as {1} cat /proc/{0}/maps",
                     s.pid, s.package_name
@@ -236,16 +233,23 @@ impl MeguminPlugin for Monitor {
                 format!("logcat -d -t 400 --pid={} -v threadtime -v epoch", s.pid)
             }
             "sysmon.dump_activity_stack" => format!("dumpsys activity package {}", s.package_name),
-            "sysmon.list_sandbox_files" => format!(
-                "run-as {} find . -type f -exec stat -c '%s|%Y|%A|%n' {{}} \\;",
-                s.package_name
-            ),
+            "sysmon.list_sandbox_files" => {
+                root_fallback = Some(format!(
+                    "cd /data/data/{} && find . -type f -exec stat -c '%s|%Y|%A|%n' {{}} \\;",
+                    s.package_name
+                ));
+                format!(
+                    "run-as {} find . -type f -exec stat -c '%s|%Y|%A|%n' {{}} \\;",
+                    s.package_name
+                )
+            }
             "sysmon.read_shared_prefs" => {
                 let name = string_arg(&a, "name")?;
                 ensure!(
                     identifier(name) && name.ends_with(".xml"),
                     "invalid preference file"
                 );
+                root_fallback = Some(format!("cat /data/data/{}/shared_prefs/{name}", s.package_name));
                 format!("run-as {} cat shared_prefs/{name}", s.package_name)
             }
             "sysmon.query_sqlite" => {
@@ -301,6 +305,10 @@ impl MeguminPlugin for Monitor {
                     return sqlite::query_copy(adb, &s, name, query).await;
                 }
                 let query = query.replace('\'', "'\\''");
+                root_fallback = Some(format!(
+                    "sqlite3 -readonly -header -csv /data/data/{}/databases/{name} '{query}'",
+                    s.package_name
+                ));
                 format!(
                     "run-as {} sqlite3 -readonly -header -csv databases/{name} '{query}'",
                     s.package_name
@@ -308,7 +316,7 @@ impl MeguminPlugin for Monitor {
             }
             _ => bail!("unknown monitoring operation"),
         };
-        let text = match adb.shell(&s.device_id, &format!("shell:{cmd}")).await {
+        let mut text = match adb.shell(&s.device_id, &format!("shell:{cmd}")).await {
             Err(e)
                 if id == "sysmon.stream_logcat"
                     && e.downcast_ref::<tokio::time::error::Elapsed>().is_some() =>
@@ -317,8 +325,19 @@ impl MeguminPlugin for Monitor {
             }
             result => result?,
         };
-        if text.trim_start().starts_with("run-as:") && text.contains("not debuggable") {
-            bail!("应用为非调试发行版，请使用可调试构建或导入应用导出的数据");
+        let needs_root_fallback = text.trim_start().starts_with("run-as:")
+            || (id == "inspector.list_modules" && text.trim().is_empty());
+        if needs_root_fallback {
+            if let Some(root_cmd) = root_fallback {
+                if let Ok(elevated) = adb.shell_root(&s.device_id, &root_cmd).await {
+                    text = elevated;
+                } else if text.trim_start().starts_with("run-as:") && text.contains("not debuggable")
+                {
+                    bail!("应用为非调试发行版且当前设备未获得 Root 权限；请在 Megumin-Lab 沙箱或已 Root 设备中查看");
+                }
+            } else if text.trim_start().starts_with("run-as:") && text.contains("not debuggable") {
+                bail!("应用为非调试发行版，请在 Megumin-Lab 沙箱或已 Root 设备中查看");
+            }
         }
         let diagnostic = text.trim_start();
         ensure!(
@@ -350,10 +369,15 @@ impl MeguminPlugin for Monitor {
                 );
             }
             if !changed.is_empty() {
+                let ws_id = c
+                    .active
+                    .as_ref()
+                    .map(|w| w.snapshot.read().id.clone())
+                    .unwrap_or_default();
                 emit(
                     &c.events,
                     "sysmon.storage",
-                    json!({"workspaceId":c.workspace()?.snapshot.read().id,"sessionId":s.session_id,"name":name,"changed":changed.len(),"timestamp":now()}),
+                    json!({"workspaceId":ws_id,"sessionId":s.session_id,"name":name,"changed":changed.len(),"timestamp":now()}),
                 );
             }
             return Ok(
@@ -391,10 +415,15 @@ impl MeguminPlugin for Monitor {
                 }
                 rows.push(json!({"time":instant.format("%m-%d %H:%M:%S%.3f").to_string(),"timestamp":instant.to_rfc3339_opts(chrono::SecondsFormat::Millis,true),"pid":pid,"tid":tid,"level":level,"tag":tag,"message":tok.collect::<Vec<_>>().join(" ")}));
             }
+            let ws_id = c
+                .active
+                .as_ref()
+                .map(|w| w.snapshot.read().id.clone())
+                .unwrap_or_default();
             emit(
                 &c.events,
                 "sysmon.logcat",
-                json!({"workspaceId":c.workspace()?.snapshot.read().id,"sessionId":s.session_id,"records":rows}),
+                json!({"workspaceId":ws_id,"sessionId":s.session_id,"records":rows}),
             );
             return Ok(json!(rows));
         }

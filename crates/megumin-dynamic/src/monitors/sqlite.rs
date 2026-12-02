@@ -36,13 +36,19 @@ pub(super) fn read_pragma(sql: &str) -> bool {
 }
 
 // Compare DB and WAL hashes before and after transfer. The SHM index may change as readers join.
-async fn inventory(
+async fn inventory_with_mode(
     adb: &AdbClient,
     s: &DynamicSessionInfo,
     name: &str,
-) -> Result<Vec<(String, u64, String)>> {
+    use_root: bool,
+) -> Result<(Vec<(String, u64, String)>, bool)> {
+    let dir_prefix = if use_root {
+        format!("/data/data/{}/databases", s.package_name)
+    } else {
+        "databases".to_owned()
+    };
     let script = format!(
-        r#"cd databases || exit 1
+        r#"cd {dir_prefix} || exit 1
 for f in {name} {name}-wal {name}-shm {name}-journal; do
     if test -f "$f"; then
         size=$(stat -c %s "$f") || exit 1
@@ -54,16 +60,25 @@ for f in {name} {name}-wal {name}-shm {name}-journal; do
 done
 echo DONE"#
     );
-    let out = adb
-        .shell(
+    let out = if use_root {
+        adb.shell_root(&s.device_id, &script).await?
+    } else {
+        adb.shell(
             &s.device_id,
             &format!("shell:run-as {} sh -c '{script}'", s.package_name),
         )
-        .await?;
-    ensure!(!out.contains("not debuggable"), "当前应用为非调试发行版，Android 拒绝 run-as。请使用可调试构建或应用导出的数据库");
+        .await?
+    };
+    if !use_root && (out.contains("not debuggable") || out.trim_start().starts_with("run-as:")) {
+        return Box::pin(inventory_with_mode(adb, s, name, true)).await;
+    }
+    ensure!(
+        !out.contains("not debuggable"),
+        "当前应用为非调试发行版且设备未获 Root 权限，请在 Megumin-Lab 沙箱或已 Root 设备中查看"
+    );
     ensure!(
         out.lines().last() == Some("DONE"),
-        "无法读取调试应用数据库，请确认应用可调试、数据库大小及读取权限"
+        "无法读取应用数据库，请确认数据库存在、大小不超过 64 MiB 且具备读取权限"
     );
     let mut files = Vec::new();
     let mut total = 0u64;
@@ -92,7 +107,7 @@ echo DONE"#
             .is_some_and(|(f, n, _)| f == name && *n >= 100),
         "数据库不存在或文件头不完整"
     );
-    Ok(files)
+    Ok((files, use_root))
 }
 
 pub(super) async fn query_copy(
@@ -102,14 +117,26 @@ pub(super) async fn query_copy(
     query: String,
 ) -> Result<Value> {
     let dir = tempfile::tempdir()?;
-    let files = inventory(adb, s, name).await?;
+    let (files, use_root) = inventory_with_mode(adb, s, name, false).await?;
+    let adbd_is_root = if use_root {
+        adb.is_root(&s.device_id).await
+    } else {
+        false
+    };
     for (file, size, expected_hash) in &files {
         use sha2::{Digest, Sha256};
-        let mut stream = adb
-            .service(
-                Some(&s.device_id),
-                &format!("exec:run-as {} cat databases/{file}", s.package_name),
+        let exec_cmd = if !use_root {
+            format!("exec:run-as {} cat databases/{file}", s.package_name)
+        } else if adbd_is_root {
+            format!("exec:cat /data/data/{}/databases/{file}", s.package_name)
+        } else {
+            format!(
+                "exec:su -c 'cat /data/data/{}/databases/{file}'",
+                s.package_name
             )
+        };
+        let mut stream = adb
+            .service(Some(&s.device_id), &exec_cmd)
             .await?
             .take(*size + 1);
         let suffix = file.strip_prefix(name).context("数据库文件名不匹配")?;
@@ -147,7 +174,7 @@ pub(super) async fn query_copy(
         .context("复制数据库超时")??;
     }
     ensure!(
-        inventory(adb, s, name).await? == files,
+        inventory_with_mode(adb, s, name, use_root).await?.0 == files,
         "数据库在复制期间发生变化，请稍后重试"
     );
     tokio::task::spawn_blocking(move || read(&dir.path().join("data.db"), &query)).await?
@@ -271,6 +298,7 @@ async fn absent_android_sqlite_uses_verified_wal_copy_through_monitor() -> Resul
         Session {
             info,
             cancel: CancellationToken::new(),
+            frida_cancel: None,
             preferences: Default::default(),
         },
     );

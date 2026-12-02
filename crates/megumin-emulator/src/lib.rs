@@ -202,7 +202,63 @@ pub async fn certificate_trust(
     (effective, added)
 }
 
-/// Stages the public PEM for Android's user-confirmed certificate installation.
+async fn ensure_root_shell(c: &ToolContext, device: &str) -> Option<bool> {
+    if adbcmd(c, Some(device), &["shell", "id", "-u"])
+        .await
+        .is_ok_and(|u| u.trim() == "0")
+    {
+        return Some(true);
+    }
+    let debuggable = adbcmd(c, Some(device), &["shell", "getprop", "ro.debuggable"])
+        .await
+        .ok()
+        .is_some_and(|v| v.trim() == "1");
+    if debuggable {
+        let _ = adbcmd(c, Some(device), &["root"]).await;
+        for _ in 0..20 {
+            if adbcmd(c, Some(device), &["shell", "id", "-u"])
+                .await
+                .is_ok_and(|u| u.trim() == "0")
+            {
+                return Some(true);
+            }
+            if let Some(port) = device
+                .strip_prefix("emulator-")
+                .and_then(|s| s.parse::<u16>().ok())
+            {
+                let _ = megumin_dynamic::adb::AdbClient::default()
+                    .register_emulator(port)
+                    .await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+    }
+    if adbcmd(c, Some(device), &["shell", "su", "-c", "id -u"])
+        .await
+        .is_ok_and(|u| u.trim() == "0")
+    {
+        return Some(false);
+    }
+    None
+}
+
+async fn run_root_shell(
+    c: &ToolContext,
+    device: &str,
+    adbd_is_root: bool,
+    script: &str,
+) -> Result<String> {
+    if adbd_is_root {
+        adbcmd(c, Some(device), &["shell", script]).await
+    } else {
+        let quoted = script.replace('\'', "'\"'\"'");
+        adbcmd(c, Some(device), &["shell", &format!("su -c '{quoted}'")]).await
+    }
+}
+
+/// Automatically installs the Megumin CA into the Android System CA store via in-memory tmpfs
+/// whenever Root/userdebug is available, falling back smoothly to user-confirmed CA import on
+/// non-rooted devices.
 pub async fn stage_user_ca(c: &ToolContext, device: &str, pem: &str, hash: &str) -> Result<Value> {
     let sdk = adbcmd(
         c,
@@ -216,7 +272,8 @@ pub async fn stage_user_ca(c: &ToolContext, device: &str, pem: &str, hash: &str)
         hash.len() == 8 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
         "无效证书摘要"
     );
-    let store = if sdk.is_some_and(|n| n >= 34) {
+    let is_apex = sdk.is_some_and(|n| n >= 34);
+    let store = if is_apex {
         "/apex/com.android.conscrypt/cacerts"
     } else {
         "/system/etc/security/cacerts"
@@ -230,12 +287,81 @@ pub async fn stage_user_ca(c: &ToolContext, device: &str, pem: &str, hash: &str)
             .filter(|v| same_certificate(v, pem))
             .map(|_| first);
         return Ok(
-            json!({"installedSystem":true,"path":path,"hash":hash,"store":store,"androidSdk":sdk,"message":"已核对系统 CA 和当前用户的停用记录"}),
+            json!({"installedSystem":true,"path":path,"hash":hash,"store":store,"androidSdk":sdk,"message":"系统级 CA 证书已就绪，HTTPS 抓包可直接解密"}),
         );
     }
+
+    // Attempt zero-click in-memory tmpfs System CA installation when root/userdebug is available.
+    if let Some(adbd_is_root) = ensure_root_shell(c, device).await {
+        let staged = format!("/data/local/tmp/megumin-ca-{hash}.0");
+        let mut cert = tempfile::Builder::new().suffix(".0").tempfile()?;
+        cert.write_all(pem.as_bytes())?;
+        cert.flush()?;
+        if adbcmd(
+            c,
+            Some(device),
+            &[
+                "push",
+                cert.path().to_str().context("证书路径编码无效")?,
+                &staged,
+            ],
+        )
+        .await
+        .is_ok()
+        {
+            let apex_propagate = if is_apex {
+                format!(
+                    "; if command -v nsenter >/dev/null 2>&1; then \
+                    for p in $(pidof zygote zygote64 system_server 2>/dev/null); do \
+                    nsenter --mount=/proc/$p/ns/mnt -- mount --bind {store} {store} 2>/dev/null || true; \
+                    done; fi"
+                )
+            } else {
+                String::new()
+            };
+            let mount_script = format!(
+                "set -e; \
+                TMP=/data/local/tmp/megumin-cacerts-stage; \
+                rm -rf \"$TMP\" && mkdir -p \"$TMP\"; \
+                cp -a {store}/. \"$TMP/\"; \
+                cp {staged} \"$TMP/{hash}.0\"; \
+                chmod 644 \"$TMP/{hash}.0\"; \
+                mount -t tmpfs tmpfs {store}; \
+                cp -a \"$TMP/.\" {store}/; \
+                chown -R root:root {store} 2>/dev/null || chown -R 0:0 {store} 2>/dev/null || true; \
+                chmod 755 {store}; \
+                chmod 644 {store}/* 2>/dev/null || true; \
+                chcon -R u:object_r:system_file:s0 {store} 2>/dev/null || true; \
+                rm -f /data/misc/user/0/cacerts-removed/{hash}.0 2>/dev/null || true; \
+                rm -rf \"$TMP\" {staged}{apex_propagate}"
+            );
+            if run_root_shell(c, device, adbd_is_root, &mount_script)
+                .await
+                .is_ok()
+            {
+                let installed_path = format!("{store}/{hash}.0");
+                let verified = adbcmd(c, Some(device), &["shell", "cat", &installed_path])
+                    .await
+                    .ok()
+                    .is_some_and(|v| same_certificate(&v, pem));
+                if verified {
+                    return Ok(json!({
+                        "installedSystem": true,
+                        "path": installed_path,
+                        "hash": hash,
+                        "store": store,
+                        "androidSdk": sdk,
+                        "method": "tmpfs_system_ca",
+                        "message": "已自动安装为系统级 CA 证书（无需手动操作，所有应用 HTTPS 抓包即刻生效）"
+                    }));
+                }
+            }
+        }
+    }
+
     if user == Some(true) {
         return Ok(
-            json!({"installedSystem":false,"installedUser":true,"hash":hash,"message":"已核对当前用户信任库中的 CA 证书内容"}),
+            json!({"installedSystem":false,"installedUser":true,"hash":hash,"message":"已检测到当前用户信任库中的 Megumin CA 证书"}),
         );
     }
     let path = "/sdcard/Download/megumin-debug-ca.crt";
@@ -268,9 +394,9 @@ pub async fn stage_user_ca(c: &ToolContext, device: &str, pem: &str, hash: &str)
     .await;
     let opened = open.is_ok_and(|out| !out.contains("Error") && !out.contains("Exception"));
     let message = if opened {
-        "已打开安全设置，请选择安装 CA 证书并选取下载目录中的 megumin-debug-ca.crt"
+        "当前设备未获 Root，已自动打开安全设置，请选择安装 CA 证书并选取 Download/megumin-debug-ca.crt"
     } else {
-        "证书已复制到下载目录，请手动打开安全设置并安装 CA 证书"
+        "当前设备未获 Root，证书已复制到 Download/megumin-debug-ca.crt，请前往系统安全设置安装 CA 证书"
     };
     Ok(
         json!({"installedSystem":false,"hash":hash,"copied":path,"androidSdk":sdk,"settingsOpened":opened,"message":message}),
@@ -466,61 +592,137 @@ async fn setup_sandbox(emulator: &Emulator, c: &ToolContext, device: &str) -> Re
     }
     let mut steps = Vec::new();
     let mut root = checks["device"]["adbRoot"] == true;
-    if owned && !root && checks["device"]["debuggable"] == true {
+    if !root && checks["device"]["debuggable"] == true {
         let result = emulator
             .provision(c, &json!({"deviceId":device,"component":"adbRoot"}))
             .await;
         root = result.as_ref().is_ok_and(|v| v["active"] == true);
-        steps.push(json!({"id":"adbRoot","label":"准备专属调试镜像 adbd","ok":root,"detail":result.err().map(|e|e.to_string())}));
+        steps.push(json!({
+            "id": "adbRoot",
+            "label": "自动启用 ADB Root 权限",
+            "ok": root,
+            "detail": result.as_ref().ok().and_then(|v| v["message"].as_str()).map(str::to_owned).or_else(|| result.err().map(|e| e.to_string()))
+        }));
         if root {
             checks = status(&emulator.state, c, Some(device)).await?;
         }
     } else {
-        steps.push(
-            json!({"id":"adbRoot","label":"检查设备权限","ok":root,"skipped":!root,
-            "detail":if root {"ADB 当前具有 Root 权限"} else {"当前使用普通 ADB shell"}}),
-        );
+        steps.push(json!({
+            "id": "adbRoot",
+            "label": "检查设备 Root 权限",
+            "ok": root,
+            "skipped": !root,
+            "detail": if root { "ADB 已具有 Root 权限" } else { "当前设备为非 Root 模式" }
+        }));
     }
-    let guest = &checks["device"];
-    let confirmed = guest["caSystemTrusted"] == true || guest["caUserTrusted"] == true;
-    let (trusted, user_action, detail) = if confirmed {
-        (true, false, json!("已核对设备信任库中的证书内容"))
+
+    let guest = checks["device"].clone();
+    let sys_trusted = guest["caSystemTrusted"] == true;
+    let (trusted, installed_system, user_action, detail) = if sys_trusted {
+        (true, true, false, json!("系统级 CA 证书已就绪"))
     } else {
         match prepare_ca(c, device).await {
-            Ok(v) => (
-                v["installedSystem"] == true || v["installedUser"] == true,
-                v["copied"].is_string(),
-                v["message"].clone(),
-            ),
-            Err(e) => (false, false, json!(e.to_string())),
+            Ok(v) => {
+                let sys = v["installedSystem"] == true;
+                let usr = v["installedUser"] == true;
+                (sys || usr, sys, !sys && v["copied"].is_string(), v["message"].clone())
+            }
+            Err(e) => (false, false, false, json!(e.to_string())),
         }
     };
-    steps.push(json!({"id":"ca","label":"核对证书并准备用户导入","ok":trusted,"skipped":false,"detail":detail}));
-    let frida = guest["fridaPid"].as_str().is_some_and(|s| !s.is_empty());
-    for (id, label, present) in [
-        ("frida", "检查 Frida 服务", frida),
-        (
-            "magisk",
-            "检查 Magisk",
-            guest["magiskVersion"]
-                .as_str()
-                .is_some_and(|s| !s.is_empty()),
-        ),
-        (
-            "lsposed",
-            "检查 LSPosed",
-            guest["lsposedDirectoryVisible"] == true,
-        ),
-    ] {
-        steps.push(json!({"id":id,"label":label,"ok":present,"skipped":!present,"detail":if present {"已检测到"} else {"当前未检测到"}}));
+    steps.push(json!({
+        "id": "ca",
+        "label": if installed_system { "自动安装系统级 CA 证书" } else { "安装调试 CA 证书" },
+        "ok": trusted,
+        "skipped": false,
+        "detail": detail
+    }));
+
+    let adb_client = megumin_dynamic::adb::AdbClient::default();
+    let mut frida_running = guest["fridaPid"].as_str().is_some_and(|s| !s.is_empty());
+    let mut frida_detail: Value = if frida_running {
+        json!(format!("Frida Server 运行中 (PID {})", guest["fridaPid"].as_str().unwrap_or("")))
+    } else {
+        Value::Null
+    };
+    if !frida_running {
+        let can_stage = guest["fridaBinaryStaged"] != true
+            && bundle(c).is_some()
+            && guest["abi"].as_str() == Some("x86_64");
+        if can_stage {
+            match emulator
+                .provision(c, &json!({"deviceId":device,"component":"frida"}))
+                .await
+            {
+                Ok(v) => {
+                    frida_running = v["running"] == true;
+                    frida_detail = v["message"].clone();
+                    steps.push(json!({
+                        "id": "stageFrida",
+                        "label": "部署并启动 Frida Server",
+                        "ok": true,
+                        "detail": v["message"]
+                    }));
+                }
+                Err(e) => {
+                    frida_detail = json!(e.to_string());
+                    steps.push(json!({
+                        "id": "stageFrida",
+                        "label": "部署并启动 Frida Server",
+                        "ok": false,
+                        "detail": e.to_string()
+                    }));
+                }
+            }
+        } else if guest["fridaBinaryStaged"] == true {
+            match megumin_dynamic::frameworks::start_frida_server(&adb_client, device).await {
+                Ok((pid, _)) => {
+                    frida_running = true;
+                    frida_detail = json!(format!("已自动启动 Frida Server (PID {pid})"));
+                }
+                Err(e) => {
+                    frida_detail = json!(e.to_string());
+                }
+            }
+        }
     }
-    steps.push(json!({"id":"adbForward27042","label":"检查 Frida 端口转发","ok":guest["adbForward27042"],"skipped":false}));
-    if owned && guest["fridaBinaryStaged"] != true {
-        let result = emulator
-            .provision(c, &json!({"deviceId":device,"component":"frida"}))
-            .await;
-        steps.push(json!({"id":"stageFrida","label":"校验并复制沙箱组件","ok":result.is_ok(),"detail":result.map(|v|v["message"].clone()).unwrap_or_else(|e|json!(e.to_string()))}));
+    steps.push(json!({
+        "id": "frida",
+        "label": "Frida Server 状态",
+        "ok": frida_running,
+        "skipped": false,
+        "detail": if frida_detail.is_null() { json!("未检测到已部署的 frida-server") } else { frida_detail }
+    }));
+
+    let mut forward_ok = guest["adbForward27042"] == true;
+    if !forward_ok && frida_running {
+        forward_ok = adb_client.forward_tcp(device, 27042, 27042).await.is_ok();
     }
+    steps.push(json!({
+        "id": "adbForward27042",
+        "label": "Frida 27042 端口转发",
+        "ok": forward_ok,
+        "skipped": false,
+        "detail": if forward_ok { "tcp:27042 已转发" } else { "等待 Frida 服务就绪" }
+    }));
+
+    let magisk_ok = guest["magiskVersion"].as_str().is_some_and(|s| !s.is_empty());
+    let lsposed_ok = guest["lsposedDirectoryVisible"] == true;
+    steps.push(json!({
+        "id": "magisk",
+        "label": "检查 Magisk",
+        "ok": magisk_ok,
+        "skipped": !magisk_ok,
+        "detail": if magisk_ok { "已检测到" } else { "可选组件（当前未安装）" }
+    }));
+    steps.push(json!({
+        "id": "lsposed",
+        "label": "检查 LSPosed",
+        "ok": lsposed_ok,
+        "skipped": !lsposed_ok,
+        "detail": if lsposed_ok { "已检测到" } else { "可选组件（当前未安装）" }
+    }));
+
     let saved = ready_snapshot(&emulator.state);
     if owned && !saved && trusted && guest["booted"] == true {
         let result = emulator
@@ -531,14 +733,41 @@ async fn setup_sandbox(emulator: &Emulator, c: &ToolContext, device: &str) -> Re
                 &json!({"action":"save","name":"Megumin-Ready"}),
             )
             .await;
-        steps.push(json!({"id":"readySnapshot","ok":result.is_ok(),"detail":result.err().map(|e|e.to_string())}));
+        steps.push(json!({
+            "id": "readySnapshot",
+            "label": "保存 Megumin-Ready 快速启动快照",
+            "ok": result.is_ok(),
+            "detail": result.err().map(|e| e.to_string())
+        }));
     } else {
-        steps.push(json!({"id":"readySnapshot","ok":saved,"skipped":true,"detail":if saved {"已有快照"} else {"专属沙箱启动且 CA 核对完成后可保存就绪快照"}}));
+        steps.push(json!({
+            "id": "readySnapshot",
+            "label": "Megumin-Ready 快速启动快照",
+            "ok": saved,
+            "skipped": true,
+            "detail": if saved { "已有就绪快照" } else { "仅在 Megumin-Lab 首次就绪时自动保存" }
+        }));
     }
-    Ok(
-        json!({"deviceId":device,"ready":trusted && frida && root,"userActionRequired":user_action,"owned":owned,
-            "manual":["用户 CA 安装确认","启动 Frida 服务及配置转发","Magisk 与 LSPosed 激活"],"steps":steps}),
-    )
+
+    let mut manual = Vec::<&str>::new();
+    if !trusted {
+        manual.push("在设备安全设置中导入 Download/megumin-debug-ca.crt");
+    }
+    if !frida_running {
+        manual.push("为当前设备架构推送或启动 frida-server");
+    }
+
+    Ok(json!({
+        "deviceId": device,
+        "ready": trusted && frida_running && root,
+        "caSystemTrusted": installed_system,
+        "fridaRunning": frida_running,
+        "adbForward27042": forward_ok,
+        "userActionRequired": user_action,
+        "owned": owned,
+        "manual": manual,
+        "steps": steps
+    }))
 }
 async fn install_workspace(c: &ToolContext, id: &str) -> Result<()> {
     let w=c.workspace()?;
@@ -1031,6 +1260,23 @@ impl Emulator {
             serial
         };
         steps.push(json!({"id":"boot","ok":true,"started":started}));
+        let mut setup_summary = Value::Null;
+        if a["autoSetup"] == true {
+            match setup_sandbox(self, c, &serial).await {
+                Ok(v) => {
+                    steps.push(json!({
+                        "id": "autoSetup",
+                        "ok": v["ready"] == true,
+                        "caSystemTrusted": v["caSystemTrusted"],
+                        "fridaRunning": v["fridaRunning"]
+                    }));
+                    setup_summary = v;
+                }
+                Err(e) => {
+                    steps.push(json!({"id":"autoSetup","ok":false,"error":e.to_string()}));
+                }
+            }
+        }
         let mut launched = false;
         let mut launch_error = None;
         let installed = c.active.is_some();
@@ -1043,10 +1289,18 @@ impl Emulator {
             }
             steps.push(json!({"id":"launch","ok":launched,"error":launch_error}));
         }
-        Ok(
-            json!({"deviceId":serial,"profile":profile,"started":started,"installed":installed,"launched":launched,
-            "launchError":launch_error,"proxyPort":proxy_port,"sandboxReady":self.owned_endpoint(Some(&serial)).await.is_some(),"steps":steps}),
-        )
+        Ok(json!({
+            "deviceId": serial,
+            "profile": profile,
+            "started": started,
+            "installed": installed,
+            "launched": launched,
+            "launchError": launch_error,
+            "proxyPort": proxy_port,
+            "sandboxReady": self.owned_endpoint(Some(&serial)).await.is_some(),
+            "setup": setup_summary,
+            "steps": steps
+        }))
     }
     async fn snapshot(
         &self,
@@ -1060,7 +1314,7 @@ impl Emulator {
             matches!(action, "list" | "save" | "load"),
             "unknown snapshot action"
         );
-        let name = args["name"].as_str().unwrap_or("Clean-Lab");
+        let name = args["name"].as_str().unwrap_or("Megumin-Ready");
         ensure!(valid_name(name), "invalid snapshot name");
         let mut cmd = vec!["emu", "avd", "snapshot", action];
         if action != "list" {
@@ -1178,36 +1432,42 @@ impl Emulator {
         let serial = string_arg(a, "deviceId")?;
         let component = string_arg(a, "component")?;
         if component == "ca" {
-            return prepare_ca(c,serial).await;
+            return prepare_ca(c, serial).await;
         }
-        verified_guest(c, serial).await?;
-        let base = bundle(c).context("select an offline sandbox directory")?;
-        match component {
-            "adbRoot" => {
-                let debuggable =
-                    adbcmd(c, Some(serial), &["shell", "getprop", "ro.debuggable"]).await?;
-                ensure!(debuggable == "1", "requires userdebug image");
-                let attempt = adbcmd(c, Some(serial), &["root"]).await;
-                let msg = attempt.unwrap_or_else(|e| e.to_string());
-                let mut ready = false;
-                for _ in 0..30 {
-                    if adbcmd(c, Some(serial), &["shell", "id", "-u"])
-                        .await
-                        .is_ok_and(|uid| uid == "0")
-                    {
-                        ready = true;
-                        break;
-                    }
-                    if let Some(port) = serial.strip_prefix("emulator-").and_then(|s| s.parse::<u16>().ok()) {
-                        let _ = megumin_dynamic::adb::AdbClient::default()
-                            .register_emulator(port)
-                            .await;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        ensure!(
+            megumin_dynamic::screen::local_device(serial),
+            "请选择本地在线 ADB 设备"
+        );
+        if component == "adbRoot" {
+            let debuggable =
+                adbcmd(c, Some(serial), &["shell", "getprop", "ro.debuggable"]).await?;
+            ensure!(debuggable.trim() == "1", "当前系统镜像不支持 adb root（需要 userdebug / eng 镜像）");
+            let attempt = adbcmd(c, Some(serial), &["root"]).await;
+            let msg = attempt.unwrap_or_else(|e| e.to_string());
+            let mut ready = false;
+            for _ in 0..30 {
+                if adbcmd(c, Some(serial), &["shell", "id", "-u"])
+                    .await
+                    .is_ok_and(|uid| uid.trim() == "0")
+                {
+                    ready = true;
+                    break;
                 }
-                ensure!(ready, "debug adbd root unavailable: {msg}");
-                Ok(json!({"component":component,"active":true,"message":msg}))
+                if let Some(port) = serial
+                    .strip_prefix("emulator-")
+                    .and_then(|s| s.parse::<u16>().ok())
+                {
+                    let _ = megumin_dynamic::adb::AdbClient::default()
+                        .register_emulator(port)
+                        .await;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
             }
+            ensure!(ready, "ADB Root 启用失败：{msg}");
+            return Ok(json!({"component":component,"active":true,"message":"ADB 已切换为 Root 模式"}));
+        }
+        let base = bundle(c).context("未发现离线沙箱目录，请在设置中选择离线沙箱目录")?;
+        match component {
             "magisk" => {
                 let path = assets::verified_file(&base, "modules/Magisk-v31.1.apk")?;
                 let r = adbcmd(
@@ -1222,14 +1482,21 @@ impl Emulator {
                 )
                 .await?;
                 ensure!(r.contains("Success"), "package manager: {r}");
-                Ok(
-                    json!({"installedManager":true,"source":"https://github.com/topjohnwu/Magisk","message":"管理应用已安装，可在设备中检查 Magisk 内核状态。"}),
-                )
+                Ok(json!({
+                    "component": component,
+                    "installedManager": true,
+                    "source": "https://github.com/topjohnwu/Magisk",
+                    "message": "Magisk 管理应用已安装到当前设备"
+                }))
             }
             "frida" => {
                 let abi =
                     adbcmd(c, Some(serial), &["shell", "getprop", "ro.product.cpu.abi"]).await?;
-                ensure!(abi == "x86_64", "sandbox ABI mismatch");
+                ensure!(
+                    abi.trim() == "x86_64",
+                    "离线内置 frida-server 仅支持 x86_64 模拟器（当前设备 ABI：{}）",
+                    abi.trim()
+                );
                 let path =
                     assets::verified_file(&base, "modules/frida-server-17.9.5-android-x86_64")?;
                 let dst = "/data/local/tmp/megumin-frida-server";
@@ -1239,19 +1506,56 @@ impl Emulator {
                     &["push", path.to_str().context("invalid path")?, dst],
                 )
                 .await?;
-                let manifest=assets::manifest(&base)?;
-                let expected=&manifest.files.iter().find(|e|e.path=="modules/frida-server-17.9.5-android-x86_64").context("缺少组件摘要")?.sha256;
-                let checksum=adbcmd(c, Some(serial), &["shell","sha256sum",dst]).await?;
-                ensure!(checksum.split_whitespace().next().is_some_and(|v|v.eq_ignore_ascii_case(expected)), "设备组件 SHA-256 不符");
+                let manifest = assets::manifest(&base)?;
+                let expected = &manifest
+                    .files
+                    .iter()
+                    .find(|e| e.path == "modules/frida-server-17.9.5-android-x86_64")
+                    .context("缺少组件摘要")?
+                    .sha256;
+                let checksum = adbcmd(c, Some(serial), &["shell", "sha256sum", dst]).await?;
+                ensure!(
+                    checksum
+                        .split_whitespace()
+                        .next()
+                        .is_some_and(|v| v.eq_ignore_ascii_case(expected)),
+                    "设备组件 SHA-256 校验失败"
+                );
                 adbcmd(c, Some(serial), &["shell", "chmod", "0755", dst]).await?;
                 let version = adbcmd(c, Some(serial), &["shell", dst, "--version"]).await?;
                 ensure!(
-                    version == "17.9.5",
-                    "unexpected Frida Server version: {version}"
+                    version.trim() == "17.9.5",
+                    "Frida Server 版本异常：{version}"
                 );
-                Ok(
-                    json!({"component":component,"binary":dst,"version":version,"message":"已在沙箱内执行版本自检。"}),
-                )
+                let adb_client = megumin_dynamic::adb::AdbClient::default();
+                let (running, pid, forwarded, start_msg) =
+                    match megumin_dynamic::frameworks::start_frida_server(&adb_client, serial).await
+                    {
+                        Ok((p, fwd)) => (
+                            true,
+                            Some(p.clone()),
+                            fwd,
+                            format!(
+                                "Frida Server 17.9.5 已部署并启动 (PID {p}，27042 端口{})",
+                                if fwd { "已转发" } else { "待转发" }
+                            ),
+                        ),
+                        Err(e) => (
+                            false,
+                            None,
+                            false,
+                            format!("Frida Server 17.9.5 已推送并通过校验，但启动失败：{e}"),
+                        ),
+                    };
+                Ok(json!({
+                    "component": component,
+                    "binary": dst,
+                    "version": version.trim(),
+                    "running": running,
+                    "pid": pid,
+                    "forwarded": forwarded,
+                    "message": start_msg
+                }))
             }
             "lsposed" => {
                 let file = "LSPosed-v1.9.2-7024-zygisk-release.zip";
@@ -1263,9 +1567,36 @@ impl Emulator {
                     &["push", path.to_str().context("invalid path")?, &dst],
                 )
                 .await?;
-                Ok(
-                    json!({"component":component,"copied":dst,"message":"已校验并复制模块包到测试设备下载目录。"}),
-                )
+                let mut installed = false;
+                if let Some(adbd_is_root) = ensure_root_shell(c, serial).await {
+                    let has_magisk = adbcmd(c, Some(serial), &["shell", "command -v magisk"])
+                        .await
+                        .ok()
+                        .is_some_and(|s| !s.trim().is_empty());
+                    if has_magisk
+                        && run_root_shell(
+                            c,
+                            serial,
+                            adbd_is_root,
+                            &format!("magisk --install-module {dst}"),
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        installed = true;
+                    }
+                }
+                let message = if installed {
+                    "已自动通过 Magisk 安装 LSPosed 模块，重启模拟器后生效"
+                } else {
+                    "已推送 LSPosed 模块包到 /sdcard/Download/，激活 Magisk 后可一键安装"
+                };
+                Ok(json!({
+                    "component": component,
+                    "copied": dst,
+                    "installed": installed,
+                    "message": message
+                }))
             }
             _ => bail!("unknown sandbox component"),
         }
@@ -1284,8 +1615,8 @@ impl MeguminPlugin for Emulator {
         let s = json!({"type":"string"});
         let d = json!({"deviceId":s});
         [
-            ("setup_sandbox","检查模拟器并准备用户证书导入","DynamicInstrument",d.clone(),vec!["deviceId"]),
-            ("quick_launch","启动模拟器并安装当前 APK","DynamicInstrument",json!({"deviceId":s,"profile":s,"workspaceId":s,"httpProxy":s,"startProxy":{"type":"boolean"}}),vec![]),
+            ("setup_sandbox","一键配置沙箱环境（Root、系统 CA、Frida 与端口转发）","DynamicInstrument",d.clone(),vec!["deviceId"]),
+            ("quick_launch","启动模拟器、自动配齐环境并安装运行当前 APK","DynamicInstrument",json!({"deviceId":s,"profile":s,"workspaceId":s,"httpProxy":s,"startProxy":{"type":"boolean"},"autoSetup":{"type":"boolean"}}),vec![]),
             ("app_action","管理设备应用","DynamicInstrument",json!({"deviceId":s,"action":s,"workspaceId":s,"packageName":s}),vec!["deviceId","action"]),
             (
                 "detect",

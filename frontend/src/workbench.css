@@ -748,6 +748,171 @@ input[type='checkbox'] {
   margin-top: 14px;
   border-top: 1px solid var(--line);
 }
+.sandbox-panel-top {
+  margin-top: 0;
+  margin-bottom: 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--canvas) 70%, transparent);
+}
+.sandbox-top-bar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.env-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.env-stat-card {
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  min-width: 0;
+}
+.env-stat-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--dim);
+  margin-bottom: 5px;
+}
+.env-stat-head .ui-badge {
+  margin-left: auto;
+}
+.env-stat-card code {
+  display: block;
+  font: 11px/1.45 var(--font-mono);
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sandbox-controls-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.inline-control-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.inline-control-row > select,
+.inline-control-row > input {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+.sandbox-steps-box {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.sandbox-advanced {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px dashed var(--line);
+}
+.sandbox-advanced > summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--dim);
+  user-select: none;
+}
+.sandbox-advanced-body {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.runtime-divider {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 14px 0 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+}
+.path-field-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  width: 100%;
+}
+.path-hint {
+  font: 11px/1.4 var(--font-mono);
+  color: var(--dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.about-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+}
+.update-card {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  font-size: 12px;
+}
+.update-card.available {
+  border-color: var(--accent-border);
+  background: color-mix(in srgb, var(--accent-bg) 50%, var(--surface));
+}
+.update-card.latest {
+  border-color: color-mix(in srgb, var(--ok) 45%, var(--line));
+}
+.update-card.error {
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--line));
+}
+.update-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.update-card p {
+  margin: 6px 0 0;
+  color: var(--dim);
+}
+.update-notes {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  max-height: 150px;
+  overflow: auto;
+  border-radius: 7px;
+  background: var(--canvas);
+  font: 11.5px/1.55 var(--font-mono);
+  white-space: pre-wrap;
+  color: var(--dim);
+}
 .sandbox-result,
 .sandbox-component {
   padding: 7px 10px;

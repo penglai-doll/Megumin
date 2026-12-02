@@ -62,7 +62,17 @@ try {
         $NativeEngineDir = Join-Path $SandboxDir 'engines/rizin'
     }
     if (!$NativeEngineDir) {
-        $NativeEngineDir = Join-Path $root 'dist/windows/v0.3.0/verified/full/portable/sandbox/engines/rizin'
+        $candidates = @(
+            Get-ChildItem -LiteralPath (Join-Path $root 'dist/windows') -Directory -ErrorAction SilentlyContinue |
+                ForEach-Object { Join-Path $_.FullName 'verified/full/portable/sandbox/engines/rizin' } |
+                Where-Object { Test-Path -LiteralPath (Join-Path $_ 'rizin.exe') } |
+                Sort-Object { (Get-Item -LiteralPath $_).LastWriteTimeUtc } -Descending
+        )
+        if ($candidates.Count -gt 0) {
+            $NativeEngineDir = $candidates[0]
+        } else {
+            $NativeEngineDir = Join-Path $root 'dist/windows/v0.1.1/verified/full/portable/sandbox/engines/rizin'
+        }
     }
     $engine = (Resolve-Path -LiteralPath $NativeEngineDir).Path
     foreach ($required in 'rizin.exe','lib/rizin/plugins/core_ghidra.dll','lib/rizin/plugins/rz_ghidra_sleigh','licenses','upstream.json') {

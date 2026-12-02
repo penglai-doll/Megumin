@@ -4,6 +4,7 @@ mod capture;
 #[cfg(test)]
 mod integration;
 mod proxy;
+mod tunnel;
 use authority::Authority;
 use capture::{Capture, Captured};
 use megumin_core::synergy::SynergyCoordinator;
@@ -28,6 +29,7 @@ struct Running {
     id: String,
     port: u16,
     tunnel_port: u16,
+    tunnel_mitm: bool,
     cancel: CancellationToken,
     task: tokio::task::JoinHandle<()>,
     binding: Option<ProxyBinding>,
@@ -66,6 +68,10 @@ impl Traffic {
         Ok(())
     }
     async fn start(&self, a: &Value, c: &ToolContext) -> Result<Value> {
+        let requested_mitm = a
+            .get("tunnelMitm")
+            .map(|value| value.as_bool().context("tunnelMitm 必须为布尔值"))
+            .transpose()?;
         let mut guard = self.run.lock().await;
         let auto = a["autoConfigureAdbProxy"] == true;
         let device = a["deviceId"]
@@ -77,6 +83,10 @@ impl Traffic {
                 "proxy already running"
             );
             let mut restore_warning = None;
+            ensure!(
+                requested_mitm.is_none_or(|v| v == run.tunnel_mitm),
+                "请先停止当前代理再更改 tunnelMitm"
+            );
             if let (true, Some(device)) = (auto, device) {
                 if let Some(binding) = &run.binding {
                     ensure!(binding.device == device, "代理已绑定到另一台设备");
@@ -86,7 +96,7 @@ impl Traffic {
                 }
             }
             return Ok(
-                json!({"active":true,"started":false,"captureId":run.id,"port":run.port,"tunnelPort":run.tunnel_port,
+                json!({"active":true,"started":false,"captureId":run.id,"port":run.port,"tunnelPort":run.tunnel_port,"tunnelMitm":run.tunnel_mitm,
                 "adbProxyConfigured":device.is_some_and(|d| run.binding.as_ref().is_some_and(|b| b.device==d)),
                 "restoreWarning":restore_warning,"warning":(auto && device.is_none()).then_some("本机代理已启动，请选择在线 ADB 设备")}),
             );
@@ -133,6 +143,7 @@ impl Traffic {
             a["sessionId"].as_str().unwrap_or("").to_owned(),
         ));
         let cancel = CancellationToken::new();
+        let tunnel_mitm = requested_mitm.unwrap_or(true);
         let proxy = proxy::prepare(
             listener,
             tunnels,
@@ -140,6 +151,7 @@ impl Traffic {
             ca,
             config,
             &a["testHosts"],
+            tunnel_mitm,
             Capture::new(self, c, session.clone(), cancel.clone()),
             cancel.clone(),
         )?;
@@ -175,6 +187,7 @@ impl Traffic {
             id: capture_id.clone(),
             _lock: lock,
             tunnel_port,
+            tunnel_mitm,
             port,
             cancel,
             task,
@@ -182,11 +195,11 @@ impl Traffic {
             session,
         });
         Ok(
-            json!({"port":port,"tunnelPort":tunnel_port,"address":"127.0.0.1","active":true,"started":true,"captureId":capture_id,"adbProxyConfigured":configured,"warning":warning,"restoreWarning":restore_warning}),
+            json!({"port":port,"tunnelPort":tunnel_port,"tunnelMitm":tunnel_mitm,"address":"127.0.0.1","active":true,"started":true,"captureId":capture_id,"adbProxyConfigured":configured,"warning":warning,"restoreWarning":restore_warning}),
         )
     }
     async fn diagnose(&self, a: &Value, c: &ToolContext) -> Result<Value> {
-        let (port, tunnel, bound) = self
+        let (port, tunnel, tunnel_mitm, bound) = self
             .run
             .lock()
             .await
@@ -196,6 +209,7 @@ impl Traffic {
                 (
                     Some(r.port),
                     Some(r.tunnel_port),
+                    r.tunnel_mitm,
                     r.binding.as_ref().map(|b| b.device.clone()),
                 )
             })
@@ -240,7 +254,7 @@ impl Traffic {
                     setting = Some(actual);
                     reverse = rev;
                     trust = megumin_emulator::certificate_trust(c, id, &ca.pem, &hash).await;
-                    if !tunnel_active && trust.0 != Some(true) && trust.1 != Some(true) {
+                    if (!tunnel_active || tunnel_mitm) && trust.0 != Some(true) && trust.1 != Some(true) {
                         issues.push("尚未确认设备信任本次抓包 CA".into());
                         advice.push("检查设备安全设置、测试应用的信任配置及系统时间");
                     }
@@ -275,7 +289,7 @@ impl Traffic {
         Ok(
             json!({"proxyActive":port.is_some(),"proxyPort":port,"adbReverseActive":reverse,"deviceHttpProxy":setting,
             "deviceId":device,"caHash":hash,"caSystemTrusted":trust.0,"caUserTrusted":trust.1,
-            "emulatorHttpProxyActive":tunnel_active,"emulatorHttpProxyHint":tunnel.map(|p|format!("-http-proxy http://127.0.0.1:{p}")),"nativeLibraries":native,
+            "emulatorHttpProxyActive":tunnel_active,"tunnelMitm":tunnel_mitm,"emulatorHttpProxyHint":tunnel.map(|p|format!("-http-proxy http://127.0.0.1:{p}")),"nativeLibraries":native,
             "issues":issues,"recommendations":advice}),
         )
     }
@@ -417,7 +431,7 @@ impl MeguminPlugin for Traffic {
         let s = json!({"type":"string"});
         let n = json!({"type":"integer"});
         let id = json!({"id":s,"allWorkspaces":{"type":"boolean"}});
-        [("start_proxy","Start loopback capture","DynamicInstrument",json!({"port":n,"sessionId":s,"deviceId":s,"autoConfigureAdbProxy":{"type":"boolean"},"upstreamCaPem":s,"upstreamProxy":s,"reuse":{"type":"boolean"},"testHosts":{"type":"array","items":{"type":"string"}}}),vec![]),
+        [("start_proxy","Start loopback capture","DynamicInstrument",json!({"port":n,"sessionId":s,"deviceId":s,"autoConfigureAdbProxy":{"type":"boolean"},"tunnelMitm":{"type":"boolean","default":true},"upstreamCaPem":s,"upstreamProxy":s,"reuse":{"type":"boolean"},"testHosts":{"type":"array","items":{"type":"string"}}}),vec![]),
     ("stop_proxy","Stop capture and restore the device","DynamicInstrument",json!({"sessionId":s,"captureId":s}),vec![]),("status","Read proxy status","DynamicObserve",json!({}),vec![]),
     ("diagnose","实时诊断抓包代理与设备信任状态","DynamicObserve",json!({"deviceId":s}),vec![]),
     ("list_flows","Captured requests and WebSocket frames","DynamicObserve",json!({"host":s,"method":s,"status":n,"mime":s,"limit":n,"allWorkspaces":{"type":"boolean"}}),vec![]),
@@ -435,8 +449,8 @@ impl MeguminPlugin for Traffic {
             "traffic.stop_proxy" => self.stop_matching(a["sessionId"].as_str(),a["captureId"].as_str(),None).await,
             "traffic.diagnose" => self.diagnose(&a, c).await,
             "traffic.status" => Ok(self.run.lock().await.as_ref().map_or(
-                json!({"active":false}),
-                |r| json!({"active":!r.task.is_finished(),"port":r.port,"tunnelPort":r.tunnel_port,"deviceId":r.binding.as_ref().map(|b|&b.device)}),
+                json!({"active":false,"tunnelMitm":false}),
+                |r| json!({"active":!r.task.is_finished(),"port":r.port,"tunnelPort":r.tunnel_port,"tunnelMitm":r.tunnel_mitm,"deviceId":r.binding.as_ref().map(|b|&b.device)}),
             )),
             "traffic.install_ca_device" => {
                 let ca = Authority::load(&self.dir)?;

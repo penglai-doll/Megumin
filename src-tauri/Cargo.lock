@@ -2852,7 +2852,7 @@ dependencies = [
 
 [[package]]
 name = "megumin-ai"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2869,7 +2869,7 @@ dependencies = [
 
 [[package]]
 name = "megumin-apk"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "asc-arsc",
@@ -2892,7 +2892,7 @@ dependencies = [
 
 [[package]]
 name = "megumin-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -2911,7 +2911,7 @@ dependencies = [
 
 [[package]]
 name = "megumin-desktop"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "megumin-server",
  "tauri",
@@ -2922,7 +2922,7 @@ dependencies = [
 
 [[package]]
 name = "megumin-dex"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "adler2",
  "anyhow",
@@ -2939,7 +2939,7 @@ dependencies = [
 
 [[package]]
 name = "megumin-dynamic"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2961,7 +2961,7 @@ dependencies = [
 
 [[package]]
 name = "megumin-elf"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2979,7 +2979,7 @@ dependencies = [
 
 [[package]]
 name = "megumin-emulator"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "directories",
@@ -2998,7 +2998,7 @@ dependencies = [
 
 [[package]]
 name = "megumin-mcp"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "megumin-core",
@@ -3009,7 +3009,7 @@ dependencies = [
 
 [[package]]
 name = "megumin-plugin-api"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3024,7 +3024,7 @@ dependencies = [
 
 [[package]]
 name = "megumin-rules"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3037,7 +3037,7 @@ dependencies = [
 
 [[package]]
 name = "megumin-server"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -3056,6 +3056,8 @@ dependencies = [
  "megumin-traffic",
  "megumin-wasm-host",
  "mime_guess",
+ "reqwest 0.12.28",
+ "semver",
  "serde",
  "serde_json",
  "tempfile",
@@ -3066,7 +3068,7 @@ dependencies = [
 
 [[package]]
 name = "megumin-traffic"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -3099,7 +3101,7 @@ dependencies = [
 
 [[package]]
 name = "megumin-wasm-host"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-trait",

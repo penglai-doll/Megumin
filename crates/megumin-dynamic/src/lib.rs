@@ -2,6 +2,7 @@ pub mod adb;
 pub mod screen;
 pub mod video;
 pub mod frameworks;
+pub mod frida_runner;
 #[cfg(feature = "frida-native")]
 pub mod frida_native;
 mod jdwp;
@@ -28,6 +29,7 @@ struct Session {
     preferences: BTreeMap<String, Value>,
     info: DynamicSessionInfo,
     cancel: CancellationToken,
+    frida_cancel: Option<CancellationToken>,
 }
 #[async_trait]
 pub trait DynamicProbeEngine: Send + Sync {
@@ -324,9 +326,8 @@ impl DynamicProbeEngine for HybridDynamicEngine {
         let name = req["packageName"].as_str().or(workspace_name.as_deref()).context("请选择工作区 APK 或指定应用包名")?;
         let mode=req["mode"].as_str().unwrap_or("attach");
         ensure!(matches!(mode,"attach"|"spawn"),"未知进程模式");
-        let replay=device==REPLAY;
-        ensure!(valid_package(name),"无效包名");
-        if !replay { ensure!(ctx.workspace()?.snapshot.read().summary.package_name==name,"目标进程与工作区 APK 不符"); }
+        let replay = device == REPLAY;
+        ensure!(valid_package(name), "无效包名");
         let mut list=self.list_processes(device).await?;
         if (mode=="spawn" || req["autoSpawn"] == true) && !replay && process_for(&list,name,None).is_none() {
             let launch=self.adb.shell(device,&format!("shell:monkey -p {name} -c android.intent.category.LAUNCHER 1")).await?;
@@ -389,6 +390,7 @@ impl DynamicProbeEngine for HybridDynamicEngine {
                     preferences: BTreeMap::new(),
                     info: info.clone(),
                     cancel: cancel.clone(),
+                    frida_cancel: None,
                 },
             );
         }
@@ -491,7 +493,7 @@ impl MeguminPlugin for HybridDynamicEngine {
     fn tools(&self) -> Vec<ToolDescriptor> {
         let s = json!({"type":"string"});
         [
-            ("run_script","启用当前进程的遥测预设",true,json!({"deviceId":s,"packageName":s,"mode":s,"sessionId":s,"presetIds":{"type":"array","items":{"type":"string"}},"customScript":s}),vec!["deviceId","packageName"]),
+            ("run_script","运行 Frida JS 脚本或启用遥测预设",true,json!({"deviceId":s,"packageName":s,"mode":s,"sessionId":s,"presetIds":{"type":"array","items":{"type":"string"}},"customScript":s,"autoStartFrida":{"type":"boolean"}}),vec!["deviceId","packageName"]),
             ("trace_method","Observe entry to one exact debug method overload",true,json!({"sessionId":s,"symbol":s,"line":{"type":"integer"},"sampleEvery":{"type":"integer"}}),vec!["sessionId","symbol"]),
             ("list_devices", "Discover devices", false, json!({}), vec![]),
             (
@@ -557,7 +559,8 @@ impl MeguminPlugin for HybridDynamicEngine {
         match id {
             "dynamic.run_script" => {
                 let device=string_arg(&a,"deviceId")?;
-                let pkg=string_arg(&a,"packageName")?;
+                let pkg=a["packageName"].as_str().filter(|s|!s.is_empty()).map(str::to_owned).or_else(|| c.active.as_ref().map(|w| w.snapshot.read().summary.package_name.clone())).context("缺少目标应用包名")?;
+                let mode = a["mode"].as_str().unwrap_or("attach");
                 let available=probes();
                 let requested=match a.get("presetIds") {
                     Some(ids)=>serde_json::from_value::<Vec<String>>(ids.clone())?,
@@ -565,23 +568,97 @@ impl MeguminPlugin for HybridDynamicEngine {
                 };
                 ensure!(requested.iter().all(|id|available.iter().any(|p|p.id==*id)),"未知遥测预设");
                 let existing=a["sessionId"].as_str();
+                let mut attach_req = a.clone();
+                attach_req["packageName"] = json!(pkg);
+                if attach_req.get("autoSpawn").is_none() {
+                    attach_req["autoSpawn"] = json!(true);
+                }
                 let info=if let Some(sid)=existing{
                     let info=self.current(sid)?;
                     ensure!(info.device_id==device && info.package_name==pkg,"会话与目标不符");
                     if device!=REPLAY { self.checked_app(sid,c).await?; } info
-                } else {self.attach(&a,c).await?};
-                let warning = if a["customScript"].as_str().is_some_and(|s| !s.trim().is_empty()) {
-                    Some(if device == REPLAY {
-                        "回放会话仅启用选中的遥测探针，自定义脚本未执行。"
+                } else {self.attach(&attach_req,c).await?};
+
+                let custom_script = a["customScript"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                let mut custom_executed = false;
+                let mut warning: Option<String> = None;
+                let mut frida_version: Option<String> = None;
+
+                if let Some(script_src) = custom_script {
+                    if device == REPLAY {
+                        warning = Some("回放会话仅启用选中的遥测探针，自定义脚本未在虚拟回放设备中执行。".into());
                     } else {
-                        frameworks::script_warning(&self.adb, device).await
-                    })
-                } else { None };
+                        let running_pid = self
+                            .adb
+                            .shell(device, frameworks::FRIDA_PID_QUERY)
+                            .await
+                            .unwrap_or_default();
+                        let mut frida_ready = running_pid
+                            .split_whitespace()
+                            .any(|p| p.parse::<u32>().is_ok_and(|n| n > 0));
+                        let mut start_err: Option<String> = None;
+                        if !frida_ready && a["autoStartFrida"].as_bool().unwrap_or(false) {
+                            match frameworks::start_frida_server(&self.adb, device).await {
+                                Ok(_) => frida_ready = true,
+                                Err(e) => start_err = Some(e.to_string()),
+                            }
+                        }
+                        if frida_ready {
+                            let parent_cancel = self
+                                .sessions
+                                .lock()
+                                .get(&info.session_id)
+                                .map(|s| s.cancel.clone())
+                                .context("会话已结束")?;
+                            match frida_runner::start_live_script(
+                                &self.adb,
+                                device,
+                                &pkg,
+                                mode,
+                                info.pid,
+                                script_src,
+                                info.clone(),
+                                c.clone(),
+                                parent_cancel,
+                            )
+                            .await
+                            {
+                                Ok(live) => {
+                                    custom_executed = true;
+                                    frida_version = Some(live.frida_version);
+                                    let mut sessions = self.sessions.lock();
+                                    if let Some(s) = sessions.get_mut(&info.session_id) {
+                                        if let Some(old) = s.frida_cancel.replace(live.cancel) {
+                                            old.cancel();
+                                        }
+                                        s.info.pid = live.pid;
+                                        s.info.engine = "frida".into();
+                                    }
+                                }
+                                Err(err) => {
+                                    warning = Some(format!(
+                                        "Frida 注入失败（{err}）；当前已回退启用内置遥测探针。"
+                                    ));
+                                }
+                            }
+                        } else if let Some(err) = start_err {
+                            warning = Some(format!(
+                                "设备未报告正在运行的 Frida 服务（自动启动失败：{err}）；当前已启用内置遥测探针。"
+                            ));
+                        } else {
+                            warning = Some(
+                                "设备未报告正在运行的 Frida 服务。请先启动 frida-server，当前已启用内置遥测探针。"
+                                    .into(),
+                            );
+                        }
+                    }
+                }
                 let mut sessions=self.sessions.lock();
                 let session=sessions.get_mut(&info.session_id).context("会话已结束")?;
                 for id in requested {if !session.info.active_probes.contains(&id){session.info.active_probes.push(id);}}
                 let mut out=json_value(&session.info)?;
-                out["customScriptExecuted"]=json!(false);
+                out["customScriptExecuted"]=json!(custom_executed);
+                if let Some(v) = frida_version { out["fridaVersion"] = json!(v); }
                 if let Some(message) = warning { out["warning"] = json!(message); }
                 Ok(out)
             }

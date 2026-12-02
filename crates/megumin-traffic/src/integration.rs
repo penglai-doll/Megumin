@@ -13,6 +13,301 @@ use tokio::{
 };
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+
+const NATIVE_HOST: &str = "api.test.local";
+
+async fn read_head(io: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<Vec<u8>> {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        ensure!(head.len() < 16_384, "oversize test header");
+        head.push(io.read_u8().await?);
+    }
+    Ok(head)
+}
+
+async fn qemu_connect(port: u16, dst: SocketAddr) -> Result<TcpStream> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
+    stream
+        .write_all(format!("CONNECT {dst} HTTP/1.1\r\nHost: {dst}\r\n\r\n").as_bytes())
+        .await?;
+    ensure!(
+        read_head(&mut stream).await?.starts_with(b"HTTP/1.1 200"),
+        "CONNECT failed"
+    );
+    Ok(stream)
+}
+
+fn trust(pem: &str) -> Result<tokio_rustls::TlsConnector> {
+    let mut roots = RootCertStore::empty();
+    roots.add(CertificateDer::from_pem_slice(pem.as_bytes())?)?;
+    tls_client(roots)
+}
+
+fn tls_client(roots: RootCertStore) -> Result<tokio_rustls::TlsConnector> {
+    let cfg = ClientConfig::builder_with_provider(Arc::new(rustls_rustcrypto::provider()))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(tokio_rustls::TlsConnector::from(Arc::new(cfg)))
+}
+
+#[tokio::test]
+async fn fragmented_client_hello_preserves_bytes_with_and_without_sni() -> Result<()> {
+    use tokio_rustls::rustls::ClientConnection;
+    let tls = tls_client(RootCertStore::empty())?;
+    for (name, sni) in [(NATIVE_HOST, Some(NATIVE_HOST)), ("127.0.0.1", None)] {
+        let mut client = ClientConnection::new(tls.config().clone(), name.try_into()?)?;
+        let mut hello = Vec::new();
+        client.write_tls(&mut hello)?;
+        assert_eq!(
+            hello.len(),
+            5 + u16::from_be_bytes([hello[3], hello[4]]) as usize
+        );
+        let mut wire = Vec::new();
+        for fragment in hello[5..].chunks(37) {
+            wire.extend_from_slice(&hello[..3]);
+            wire.extend_from_slice(&(fragment.len() as u16).to_be_bytes());
+            wire.extend_from_slice(fragment);
+        }
+        wire.extend_from_slice(b"following bytes");
+        let (reader, mut writer) = tokio::io::duplex(11);
+        let expected = wire.clone();
+        let send = tokio::spawn(async move { writer.write_all(&wire).await });
+        let (proto, mut stream) = tunnel::inspect(reader).await;
+        assert!(matches!(proto, tunnel::Protocol::Tls(found) if found.as_deref() == sni));
+        let mut replay = Vec::new();
+        stream.read_to_end(&mut replay).await?;
+        assert_eq!(replay, expected);
+        send.await??;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn qemu_ip_connect_uses_sni_for_leaf_upstream_and_flows() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let cfg = tempfile::tempdir()?;
+        let origin_cfg = tempfile::tempdir()?;
+        let origin_ca = Authority::load(origin_cfg.path())?;
+        let app_ca = Authority::load(cfg.path())?;
+        let ctx = MeguminKernel::default().context();
+        let p = Traffic::new(cfg.path().into(), Default::default());
+        let origin = TcpListener::bind("127.0.0.1:0").await?;
+        let dst = origin.local_addr()?;
+        let accept = TlsAcceptor::from(origin_ca.tls(NATIVE_HOST)?);
+        let server = tokio::spawn(async move {
+            let mut tls = accept.accept(origin.accept().await?.0).await?;
+            assert_eq!(tls.get_ref().1.server_name(), Some(NATIVE_HOST));
+            let head = String::from_utf8(read_head(&mut tls).await?)?;
+            assert!(head.starts_with("POST /native HTTP/1.1\r\n"));
+            assert!(head.to_lowercase().contains(&format!("host: {NATIVE_HOST}:{}", dst.port())));
+            let mut body = [0; 4];
+            tls.read_exact(&mut body).await?;
+            assert_eq!(&body, b"ping");
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npong").await?;
+            tls.shutdown().await?;
+            let tls = accept.accept(origin.accept().await?.0).await?;
+            let mut ws = tokio_tungstenite::accept_async(tls).await?;
+            let frame = ws.next().await.context("missing WS frame")??;
+            ws.send(frame).await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        let run = p.start(&json!({"port":0,"testHosts":[NATIVE_HOST],"upstreamCaPem":origin_ca.pem}), &ctx).await?;
+        let port = run["tunnelPort"].as_u64().unwrap() as u16;
+        assert_eq!(p.invoke_tool("traffic.status", json!({}), &ctx).await?["tunnelMitm"], true);
+        let client = trust(&app_ca.pem)?;
+        let name = tokio_rustls::rustls::pki_types::ServerName::try_from(NATIVE_HOST)?;
+        let mut tls = client.connect(name.clone(), qemu_connect(port, dst).await?).await?;
+        tls.write_all(format!("POST /native HTTP/1.1\r\nHost: {NATIVE_HOST}:{}\r\nContent-Length: 4\r\nConnection: close\r\n\r\nping", dst.port()).as_bytes()).await?;
+        assert!(read_head(&mut tls).await?.starts_with(b"HTTP/1.1 200"));
+        let mut reply = [0; 4];
+        tls.read_exact(&mut reply).await?;
+        assert_eq!(&reply, b"pong");
+        let tls = client.connect(name, qemu_connect(port, dst).await?).await?;
+        let (mut socket, _) = tokio_tungstenite::client_async(format!("wss://{NATIVE_HOST}:{}/ws", dst.port()), tls).await?;
+        socket.send(Message::text("native frame")).await?;
+        assert_eq!(socket.next().await.context("no echo")??.to_text()?, "native frame");
+        server.await??;
+        let rows = p.invoke_tool("traffic.list_flows", json!({}), &ctx).await?;
+        let rows = rows.as_array().unwrap();
+        let http = rows.iter().find(|v| v["protocol"] == "https").unwrap();
+        assert_eq!(http["url"], format!("https://{NATIVE_HOST}:{}/native", dst.port()));
+        assert_eq!(http["status"], 200);
+        let detail = p.get(http["id"].as_str().unwrap(), "", false)?;
+        assert_eq!(detail["requestBody"]["text"], "ping");
+        assert_eq!(detail["responseBody"]["text"], "pong");
+        for direction in ["send", "receive"] {
+            assert!(rows.iter().any(|v| v["protocol"] == "websocket" && v["direction"] == direction && v["host"] == NATIVE_HOST));
+        }
+        p.stop().await?;
+        Ok::<_, anyhow::Error>(())
+    }).await?
+}
+
+#[tokio::test]
+async fn qemu_tls_rejection_reports_sni_before_connecting_upstream() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let cfg = tempfile::tempdir()?;
+        let ctx = MeguminKernel::default().context();
+        let mut events = ctx.events.subscribe();
+        let p = Traffic::new(cfg.path().into(), Default::default());
+        let run = p
+            .start(&json!({"port":0, "testHosts":[NATIVE_HOST]}), &ctx)
+            .await?;
+        let tcp = qemu_connect(
+            run["tunnelPort"].as_u64().unwrap() as u16,
+            "127.0.0.1:443".parse()?,
+        )
+        .await?;
+        assert!(
+            tls_client(RootCertStore::from_iter(
+                webpki_roots::TLS_SERVER_ROOTS.iter().cloned()
+            ))?
+            .connect(NATIVE_HOST.try_into()?, tcp)
+            .await
+            .is_err()
+        );
+        let flow = loop {
+            let event = events.recv().await?;
+            if event.kind == "traffic.flow" {
+                break event.payload;
+            }
+        };
+        assert_eq!(flow["url"], format!("https://{NATIVE_HOST}:443/"));
+        assert_eq!(flow["host"], NATIVE_HOST);
+        assert_eq!(flow["protocol"], "https-tls-error");
+        assert!(
+            flow["note"].as_str().unwrap().contains("UnknownCA"),
+            "{}",
+            flow["note"]
+        );
+        p.stop().await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn qemu_tls_passthrough_keeps_origin_certificate_and_records_only_sni() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let cfg = tempfile::tempdir()?;
+        let origin_cfg = tempfile::tempdir()?;
+        let origin_ca = Authority::load(origin_cfg.path())?;
+        let accept = TlsAcceptor::from(origin_ca.tls(NATIVE_HOST)?);
+        let ctx = MeguminKernel::default().context();
+        let p = Traffic::new(cfg.path().into(), Default::default());
+        for (mitm, host) in [(false, NATIVE_HOST), (true, "different.test.local")] {
+            let origin = TcpListener::bind("127.0.0.1:0").await?;
+            let dst = origin.local_addr()?;
+            let accept = accept.clone();
+            let server = tokio::spawn(async move {
+                let mut io = accept.accept(origin.accept().await?.0).await?;
+                let value = io.read_u32().await?;
+                io.write_u32(value).await?;
+                io.shutdown().await
+            });
+            let run = p
+                .start(
+                    &json!({"port":0, "tunnelMitm":mitm, "testHosts":[host]}),
+                    &ctx,
+                )
+                .await?;
+            assert_eq!(
+                p.invoke_tool("traffic.status", json!({}), &ctx).await?["tunnelMitm"],
+                mitm
+            );
+            let tcp = qemu_connect(run["tunnelPort"].as_u64().unwrap() as u16, dst).await?;
+            let mut io = trust(&origin_ca.pem)?
+                .connect(NATIVE_HOST.try_into()?, tcp)
+                .await?;
+            io.write_u32(0x12ff_3456).await?;
+            assert_eq!(io.read_u32().await?, 0x12ff_3456);
+            server.await??;
+            let rows = p.invoke_tool("traffic.list_flows", json!({}), &ctx).await?;
+            assert_eq!(rows.as_array().unwrap().len(), 1);
+            assert_eq!(rows[0]["protocol"], "tcp-tunnel");
+            assert_eq!(rows[0]["host"], NATIVE_HOST);
+            p.stop().await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn qemu_plain_http_preserves_pipelined_prefix_and_guest_host() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let cfg = tempfile::tempdir()?;
+        let ctx = MeguminKernel::default().context();
+        let p = Traffic::new(cfg.path().into(), Default::default());
+        let origin = TcpListener::bind("127.0.0.1:0").await?;
+        let dst = origin.local_addr()?;
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = origin.accept().await?;
+            let head = String::from_utf8(read_head(&mut stream).await?)?;
+            assert!(head.starts_with("GET /plain HTTP/1.1\r\n"));
+            assert!(head.to_ascii_lowercase().contains("host: api.test.local\r\n"));
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nplain").await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        let run = p.start(&json!({"port":0, "testHosts":[NATIVE_HOST]}), &ctx).await?;
+        let mut io = TcpStream::connect(("127.0.0.1", run["tunnelPort"].as_u64().unwrap() as u16)).await?;
+        io.write_all(format!("CONNECT {dst} HTTP/1.1\r\nHost: {dst}\r\n\r\nGET /plain HTTP/1.1\r\nHost: {NATIVE_HOST}\r\nConnection: close\r\n\r\n").as_bytes()).await?;
+        assert!(read_head(&mut io).await?.starts_with(b"HTTP/1.1 200"));
+        assert!(read_head(&mut io).await?.starts_with(b"HTTP/1.1 200"));
+        let mut body = Vec::new();
+        io.read_to_end(&mut body).await?;
+        assert_eq!(body, b"plain");
+        server.await??;
+        let rows = p.invoke_tool("traffic.list_flows", json!({}), &ctx).await?;
+        assert_eq!(rows[0]["url"], format!("http://{NATIVE_HOST}/plain"));
+        assert_eq!(rows[0]["status"], 200);
+        p.stop().await?;
+        Ok::<_, anyhow::Error>(())
+    }).await?
+}
+
+#[tokio::test]
+async fn qemu_unknown_and_server_first_protocols_preserve_bytes_in_both_directions() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let cfg = tempfile::tempdir()?;
+        let ctx = MeguminKernel::default().context();
+        let p = Traffic::new(cfg.path().into(), Default::default());
+        let run = p.start(&json!({"port":0}), &ctx).await?;
+        for prefix in [
+            &b""[..],
+            b"G",
+            b"\x16\x03\x03\xff\xff",
+            b"GET raw\r\n",
+            b"\0\xff",
+        ] {
+            let origin = TcpListener::bind("127.0.0.1:0").await?;
+            let dst = origin.local_addr()?;
+            let peer = tokio::spawn(async move {
+                let (mut io, _) = origin.accept().await?;
+                io.write_all(b"HELLO").await?;
+                let mut buf = Vec::new();
+                io.read_to_end(&mut buf).await?;
+                io.write_all(&buf).await?;
+                Ok::<_, anyhow::Error>(())
+            });
+            let mut io = qemu_connect(run["tunnelPort"].as_u64().unwrap() as u16, dst).await?;
+            io.write_all(prefix).await?;
+            let mut greeting = [0; 5];
+            io.read_exact(&mut greeting).await?;
+            assert_eq!(&greeting, b"HELLO");
+            io.write_all(b"\x01\x00\xff").await?;
+            io.shutdown().await?;
+            let mut echo = Vec::new();
+            io.read_to_end(&mut echo).await?;
+            assert_eq!(echo, [prefix, b"\x01\x00\xff"].concat());
+            peer.await??;
+        }
+        p.stop().await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
 #[tokio::test]
 async fn loopback_http_tls_ws_redaction_replay_and_shutdown() -> Result<()> {
     let _ = rustls_rustcrypto::provider().install_default();

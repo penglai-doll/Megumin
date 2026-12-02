@@ -26,6 +26,62 @@ async fn pick_apk_file(app: tauri::AppHandle) -> Result<Option<String>, String> 
     recv.await.map_err(|e| e.to_string())
 }
 #[tauri::command]
+async fn pick_executable_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let (send, recv) = tokio::sync::oneshot::channel();
+    let dialog = app.dialog().file();
+    #[cfg(target_os = "windows")]
+    let dialog = dialog
+        .add_filter("可执行文件", &["exe", "bat", "cmd"])
+        .add_filter("所有文件", &["*"]);
+    dialog.pick_file(move |file| {
+        let result = file
+            .map(|file| file.into_path().map(|p| p.to_string_lossy().into_owned()))
+            .transpose()
+            .map_err(|e| e.to_string());
+        let _ = send.send(result);
+    });
+    recv.await.map_err(|e| e.to_string())?
+}
+fn external_url(input: &str) -> Result<tauri::Url, String> {
+    let invalid = || "需要完整的 HTTP 或 HTTPS 地址".to_owned();
+    let (scheme, rest) = input.split_once("://").ok_or_else(invalid)?;
+    if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        || rest.is_empty()
+        || rest.starts_with(['/', '?', '#'])
+        || input.contains('\\')
+        || input.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(invalid());
+    }
+    let url = tauri::Url::parse(input).map_err(|_| invalid())?;
+    url.host().ok_or_else(invalid)?;
+    Ok(url)
+}
+#[tauri::command]
+async fn open_external_url(url: String) -> Result<(), String> {
+    let url = external_url(&url)?;
+    #[cfg(target_os = "windows")]
+    let mut browser = {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("rundll32.exe");
+        cmd.creation_flags(0x08000000)
+            .arg("url.dll,FileProtocolHandler");
+        cmd
+    };
+    #[cfg(target_os = "macos")]
+    let mut browser = std::process::Command::new("open");
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let mut browser = std::process::Command::new("xdg-open");
+    let status = tauri::async_runtime::spawn_blocking(move || browser.arg(url.as_str()).status())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err(format!("系统浏览器启动程序返回 {status}"));
+    }
+    Ok(())
+}
+#[tauri::command]
 async fn pick_directory(app: tauri::AppHandle) -> Result<Option<String>, String> {
     let (send, recv) = tokio::sync::oneshot::channel();
     app.dialog().file().pick_folder(move |folder| {
@@ -89,6 +145,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_engine_url,
             pick_apk_file,
+            pick_executable_file,
+            open_external_url,
             pick_directory,
             save_export
         ])
@@ -101,4 +159,33 @@ fn main() {
                 let _ = tauri::async_runtime::block_on(megumin_server::shutdown_dynamic(k));
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::external_url;
+
+    #[test]
+    fn accepts_web_links_and_rejects_invalid_external_targets() {
+        for valid in [
+            "https://example.com/releases?a=1&b=2",
+            "HTTP://localhost:8080",
+        ] {
+            assert!(external_url(valid).is_ok());
+        }
+        for invalid in [
+            "file:///tmp/example",
+            "javascript:alert(1)",
+            "https:example.com",
+            "https:///example.com",
+            "https://",
+            "https://bad:port",
+            "https://a/ b",
+            "https://a/\r\nb",
+            "https://a/\u{0000}",
+            "https://example.com\\foo",
+        ] {
+            assert!(external_url(invalid).is_err());
+        }
+    }
 }

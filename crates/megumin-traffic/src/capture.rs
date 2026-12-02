@@ -157,7 +157,7 @@ impl Capture {
         }
         self.workspace.clone()
     }
-    pub fn request(&self, req: &Request<Incoming>, uri: &Uri) -> Captured {
+    pub fn request<B>(&self, req: &Request<B>, uri: &Uri) -> Captured {
         Captured {
             started: std::time::Instant::now(),
             meta: json!({"id":id("flow"),"timestamp":now(),"workspaceId":self.workspace_id(),"sessionId":&*self.session.read(),"method":req.method().as_str(),"url":uri.to_string(),"host":uri.host().unwrap_or(""),"path":uri.path(),"requestHeaders":headers(req.headers()),"protocol":uri.scheme_str().unwrap_or("http")}),

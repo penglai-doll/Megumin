@@ -17,9 +17,10 @@ import { usePrefs } from '../settings';
 import type { DynamicSessionInfo, ProbeTemplate } from '../types/protocol';
 import { SyntaxCodeView } from '../components/SyntaxCodeView';
 
-const DEFAULT_SCRIPT = `// Megumin 动态分析脚本草稿（点击运行启动已勾选的内置探针，自定义 JS 可一键复制供本机 Frida CLI 运行）
+const DEFAULT_SCRIPT = `// Megumin Frida 实时脚本（点击“运行 Frida 脚本”将直接注入目标进程并实时回传 send() 与 console.log()）
 Java.perform(function () {
   console.log('[Megumin] Java Runtime attached');
+  send({ category: 'lifecycle', title: 'Frida 脚本已就绪', message: 'Java Runtime attached' });
 });
 `;
 
@@ -117,6 +118,7 @@ Java.perform(function () {
 
 type RunScriptResponse = DynamicSessionInfo & {
   customScriptExecuted?: boolean;
+  fridaVersion?: string | null;
   warning?: string;
 };
 
@@ -165,7 +167,9 @@ export function FridaStudioPanel({
     adbForward27042?: boolean | null;
     hostFridaVersion?: string | null;
     hostFridaPath?: string | null;
+    customJsExecution?: boolean;
   } | null>(null);
+  const [startingServer, setStartingServer] = useState(false);
 
   const hasRealDevice = Boolean(device) && !device?.startsWith('sim-');
 
@@ -206,10 +210,48 @@ export function FridaStudioPanel({
     setTab('editor');
     setStatusInfo({
       kind: 'info',
-      text: '已载入豆之助生成的观测脚本，可点击“复制脚本”在本地 Frida CLI 使用，或启动预设遥测采集。',
+      text: '已载入豆之助生成的 Frida 脚本，点击右上角“运行 Frida 脚本”即可直接注入目标进程！',
     });
     setErrMsg('');
   }, [draft]);
+
+  async function startFridaServerNow() {
+    if (!device) return;
+    setStartingServer(true);
+    setErrMsg('');
+    setStatusInfo(null);
+    try {
+      const staged = fridaEnv?.fridaBinaryStaged === true;
+      if (staged) {
+        const rec = await client.invokeTool('framework.manage_frida_server', {
+          deviceId: device,
+          action: 'start',
+        });
+        if (!rec.ok) throw Error(rec.summary);
+        const data = rec.data as { pid?: string; forwarded?: boolean };
+        setStatusInfo({
+          kind: 'ok',
+          text: `frida-server 已启动（PID ${data.pid || '?'}，27042 端口${data.forwarded ? '已转发' : '待转发'}）`,
+        });
+      } else {
+        const rec = await client.invokeTool('emulator.provision', {
+          deviceId: device,
+          component: 'frida',
+        });
+        if (!rec.ok) throw Error(rec.summary);
+        const data = rec.data as { message?: string };
+        setStatusInfo({
+          kind: 'ok',
+          text: data.message || 'Frida Server 已部署并启动',
+        });
+      }
+      await refreshFridaEnv();
+    } catch (e) {
+      setErrMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setStartingServer(false);
+    }
+  }
 
   async function runTelemetry() {
     setRunning(true);
@@ -230,6 +272,7 @@ export function FridaStudioPanel({
             mode: injectMode,
             presetIds: selected,
             customScript: code.trim() || undefined,
+            autoStartFrida: true,
           }),
         }
       );
@@ -248,13 +291,14 @@ export function FridaStudioPanel({
       if (res.customScriptExecuted) {
         setStatusInfo({
           kind: 'ok',
-          text: `自定义脚本与 ${probeCount} 项动态探针已运行（引擎：${res.engine} · PID ${res.pid}）。`,
+          text: `Frida 脚本已实时注入运行（Frida ${res.fridaVersion || ''} · PID ${res.pid}），输出将实时流入“实时事件流”标签页！`,
         });
+        await refreshFridaEnv();
       } else {
         setStatusInfo({
           kind: 'info',
           text: `已启用 ${probeCount} 项动态探针（引擎：${res.engine} · PID ${res.pid}）。${
-            res.warning || '自定义 JS 脚本可点击“复制脚本”在本机 Frida CLI 中执行。'
+            res.warning || '请先点击“启动 frida-server”后再运行自定义 JS 脚本。'
           }`,
         });
       }
@@ -297,7 +341,7 @@ export function FridaStudioPanel({
         <div className="seg-tabs compact">
           {(
             [
-              ['editor', '脚本草稿', Code2],
+              ['editor', 'Frida 脚本', Code2],
               ['library', `内置探针库 (${selected.length})`, FileCode2],
               ['events', '实时事件流', Activity],
             ] as const
@@ -337,7 +381,7 @@ export function FridaStudioPanel({
             onClick={() => void runTelemetry()}
           >
             <Play size={12} />
-            {running ? '启动中…' : '运行探针'}
+            {running ? '注入中…' : '运行 Frida 脚本'}
           </button>
         </div>
       </div>
@@ -350,16 +394,31 @@ export function FridaStudioPanel({
               ? `frida-server 运行中 (PID ${fridaEnv.fridaPid})`
               : fridaEnv.fridaBinaryStaged
                 ? 'frida-server 已部署但未启动'
-                : '设备未检出 frida-server'}
+                : '设备未启动 frida-server'}
           </span>
+          {!fridaEnv.fridaPid && (
+            <button
+              type="button"
+              className="ui-btn sm primary"
+              disabled={startingServer}
+              onClick={() => void startFridaServerNow()}
+            >
+              <Zap size={11} />
+              {startingServer
+                ? '正在启动…'
+                : fridaEnv.fridaBinaryStaged
+                  ? '一键启动 frida-server'
+                  : '一键部署并启动 Frida'}
+            </button>
+          )}
           {fridaEnv.hostFridaVersion !== undefined && (
             <span
               className={`doctor-pill ${fridaEnv.hostFridaVersion ? 'ok' : 'warn'}`}
               title={fridaEnv.hostFridaPath || ''}
             >
               {fridaEnv.hostFridaVersion
-                ? `本机 Frida CLI v${fridaEnv.hostFridaVersion}`
-                : '本机未安装 frida-tools'}
+                ? `本机 Frida v${fridaEnv.hostFridaVersion}${fridaEnv.customJsExecution ? ' · 实时执行就绪' : ''}`
+                : '本机未检测到 python frida'}
             </span>
           )}
           {fridaEnv.adbForward27042 !== undefined && fridaEnv.adbForward27042 !== null && (
