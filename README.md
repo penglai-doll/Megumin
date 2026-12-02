@@ -1,13 +1,13 @@
 # MEGUMIN (惠惠) — All-in-One Rust APK Analysis Workbench
 
-[![Release](https://img.shields.io/badge/release-v0.1.0-crimson)](https://github.com/penglai-doll/Megumin/releases/tag/v0.1.0)
+[![Release](https://img.shields.io/badge/release-v0.1.1-crimson)](https://github.com/penglai-doll/Megumin/releases/tag/v0.1.1)
 [![Rust](https://img.shields.io/badge/Rust-2024%20Edition-orange)](#从源码构建)
 [![Tauri v2](https://img.shields.io/badge/Desktop-Tauri%20v2-24C8DB)](#下载与安装)
-[![MCP](https://img.shields.io/badge/MCP-81%20Unified%20Tools-9d6bff)](#ai-助手与-mcp-协议)
+[![MCP](https://img.shields.io/badge/MCP-82%20Unified%20Tools-9d6bff)](#ai-助手与-mcp-协议)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 
 > **MEGUMIN** 是一个面向 Android 移动安全研究与逆向工程的纯 **Rust** 全栈 APK 静态 + 动态 + AI 插件化分析工作台。  
-> 零外部工具目录依赖 · Multi-DEX 反编译 · 高速大型 ELF (`.so`) 汇编与 Rizin 伪 C 还原 · H.264/MJPEG 实时投屏 · 本机 HTTP/HTTPS 抓包 · 81 个统一 MCP 工具。
+> 零外部工具目录依赖 · Multi-DEX 反编译 · 高速大型 ELF (`.so`) 汇编与 Rizin 伪 C 还原 · H.264/MJPEG 实时投屏 · 本机 HTTP/HTTPS 抓包与诊断 · 全局原生右键菜单 · 82 个统一 MCP 工具。
 
 ---
 
@@ -29,18 +29,18 @@
 
 ### 3. 插件化架构与双向 AI / MCP 生态
 - **Grimoire 三层插件体系**：统一 `ToolDescriptor` 一次注册即可同时暴露给 **GUI / 内置 AI / MCP Server / CLI**，支持内置 Rust 插件、WASM 沙箱插件（`wasmtime`）与热重载声明式 Rule/Skill/Probe 包。
-- **81 个内建统一工具**：原生支持 **MCP stdio**（`megumin mcp --stdio`）与 **Streamable HTTP**（`http://127.0.0.1:7331/mcp`），一键接入 Claude Code、Codex、Cursor 等外部 Agent；内置 AI 助手兼容 DeepSeek / OpenAI / Anthropic / Ollama 本地模型（无 API Key 时自动启用本地确定性规则研判）。
-- **精致可定制桌面体验**：Tauri v2 无边框一体化窗口、Dockview 多窗口自由停靠、四套主题（曜石红魔 / 极夜深蓝 / 羊皮纸浅色 / 高对比度）与常规/中二双语文案随时切换，100% 本地运行、零后台遥测上报。
+- **82 个内建统一工具**：原生支持 **MCP stdio**（`megumin mcp --stdio`）与 **Streamable HTTP**（`http://127.0.0.1:7331/mcp`），一键接入 Claude Code、Codex、Cursor 等外部 Agent；内置 AI 助手兼容 DeepSeek / OpenAI / Anthropic / Ollama 本地模型（无 API Key 时自动启用本地确定性规则研判）。
+- **精致可定制桌面体验**：Tauri v2 无边框一体化窗口、全局原生上下文右键菜单、Dockview 多窗口自由停靠、四套主题（曜石红魔 / 极夜深蓝 / 羊皮纸浅色 / 高对比度）与常规/中二双语文案随时切换，100% 本地运行、零后台遥测上报。
 
 ---
 
 ## 下载与安装
 
-前往 [**GitHub Releases (v0.1.0)**](https://github.com/penglai-doll/Megumin/releases/tag/v0.1.0) 下载 Windows x64 安装包或便携版（内置 Rizin + `rz-ghidra` 引擎与独立 CLI）：
+前往 [**GitHub Releases (v0.1.1)**](https://github.com/penglai-doll/Megumin/releases/tag/v0.1.1) 下载 Windows x64 安装包或便携版（内置 Rizin + `rz-ghidra` 引擎与独立 CLI）：
 
-- `Megumin_0.1.0_x64-lite-setup.exe` — Windows NSIS 安装程序（推荐）
-- `Megumin_0.1.0_x64-lite-setup.msi` — Windows MSI 安装包
-- `Megumin_0.1.0_x64-lite-portable.7z` — 免安装便携版（解压后运行 `Megumin.exe`）
+- `Megumin_0.1.1_x64-lite-setup.exe` — Windows NSIS 安装程序（推荐）
+- `Megumin_0.1.1_x64-lite-setup.msi` — Windows MSI 安装包
+- `Megumin_0.1.1_x64-lite-portable.7z` — 免安装便携版（解压后运行 `Megumin.exe`）
 - `SHA256SUMS.txt` — 发布包 SHA-256 校验清单
 
 > **提示**：Lite 版直接复用本机已安装的 Android Studio 模拟器或 USB 调试设备。如需制作完全离线的 Android 沙箱便携目录，可使用仓库内置的 [`scripts/prepare-sandbox.py`](scripts/prepare-sandbox.py) 从官方源校验组装，再通过 `scripts/build-windows-exe.ps1 -Profile full -SandboxDir <目录>` 打包。

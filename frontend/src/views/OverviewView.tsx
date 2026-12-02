@@ -3,6 +3,7 @@ import {ExplosionMagicCircle} from '../components/Icons';
 import {usePrefs} from '../settings';
 import React from 'react';
 import {
+  Activity,
   AlertTriangle,
   ArrowUpRight,
   CheckCircle2,
@@ -31,6 +32,7 @@ interface OverviewViewProps {
   onJumpToFinding: (finding: SecurityFinding) => void;
   onAskAiAboutFinding: (finding: SecurityFinding) => void;
   onOpenStaticTab: (subtab: 'code' | 'manifest' | 'elf') => void;
+  onOpenDynamic?: () => void;
 }
 
 function formatBytes(bytes: number): string {
@@ -49,6 +51,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   onJumpToFinding,
   onAskAiAboutFinding,
   onOpenStaticTab,
+  onOpenDynamic,
 }) => {
   const {t,settings}=usePrefs();
   const report = workspace.explosion;
@@ -197,6 +200,16 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                 {settings.appearance.chuunibyou?'一键爆裂全链路分析':'清单 · 代码 · 原生库'}
               </span>
             </button>
+            {onOpenDynamic && workspace.id && (
+              <button
+                type="button"
+                onClick={onOpenDynamic}
+                className="px-4 py-2 rounded-xl text-[12px] font-medium text-[#f6d27a] bg-[#d9a441]/14 hover:bg-[#d9a441]/24 border border-[#d9a441]/40 flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <Activity className="w-3.5 h-3.5" />
+                <span>进入动态工作台 · 一键抓包</span>
+              </button>
+            )}
           </div>
         </div>
 

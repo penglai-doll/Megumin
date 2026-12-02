@@ -2,9 +2,12 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   CheckCircle2,
   Cpu,
+  HardDriveDownload,
   Info,
   Layers,
   RefreshCw,
+  RotateCcw,
+  Save,
   Shield,
   Square,
   Terminal,
@@ -19,6 +22,34 @@ type FwStatus = {
   nativeBridge?: string;
   lsposedPid?: string;
   fridaPid?: string;
+  hostFridaPath?: string | null;
+  hostFridaVersion?: string | null;
+  fridaBinaryStaged?: boolean | null;
+  adbForward27042?: boolean | null;
+};
+
+type SandboxSnapshotInfo = {
+  bundled?: boolean;
+  sandboxDir?: string | null;
+  profile?: string | null;
+  readySnapshot?: boolean | null;
+  abilist?: string[];
+  device?: {
+    serial?: string;
+    booted?: boolean;
+    abi?: string;
+    abilist?: string[];
+    debuggable?: boolean;
+    adbRoot?: boolean;
+    caSystemTrusted?: boolean | null;
+    caUserTrusted?: boolean | null;
+    fridaPid?: string;
+    fridaBinaryStaged?: boolean | null;
+    hostFridaVersion?: string | null;
+    magiskVersion?: string;
+    lsposedDirectoryVisible?: boolean;
+    httpProxy?: string | null;
+  } | null;
 };
 
 type FwModule = {
@@ -46,6 +77,7 @@ export function MagiskLsposedPanel({
   const call = useObservation();
   const [tab, setTab] = useState<FwTab>('status');
   const [status, setStatus] = useState<FwStatus | null>(null);
+  const [sandbox, setSandbox] = useState<SandboxSnapshotInfo | null>(null);
   const [modules, setModules] = useState<FwModule[]>([]);
   const [readable, setReadable] = useState(true);
   const [logs, setLogs] = useState('');
@@ -67,8 +99,14 @@ export function MagiskLsposedPanel({
       try {
         const args = { deviceId: device };
         if (targetTab === 'status') {
-          const r = await call<FwStatus>('frameworks.status', args);
+          const [r, sb] = await Promise.all([
+            call<FwStatus>('frameworks.status', args),
+            call<SandboxSnapshotInfo>('emulator.sandbox_status', args).catch(
+              () => null
+            ),
+          ]);
           setStatus(r);
+          setSandbox(sb);
         } else if (targetTab === 'magisk' || targetTab === 'lsposed') {
           const r = await call<{
             readable: boolean;
@@ -92,6 +130,47 @@ export function MagiskLsposedPanel({
   useEffect(() => {
     if (hasDevice) void refresh(tab);
   }, [hasDevice, device, tab, refresh]);
+
+  async function provisionComponent(component: 'adbRoot' | 'ca' | 'frida' | 'magisk' | 'lsposed') {
+    setBusy(true);
+    setErr('');
+    setInfo('');
+    try {
+      const r = await call<{ message?: string; copied?: string; binary?: string }>(
+        'emulator.provision',
+        { deviceId: device, component }
+      );
+      setInfo(r.message || r.copied || r.binary || `组件 ${component} 已处理完成`);
+      await refresh('status');
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function manageSnapshot(action: 'save' | 'load') {
+    setBusy(true);
+    setErr('');
+    setInfo('');
+    try {
+      await call('emulator.snapshot', {
+        deviceId: device,
+        action,
+        name: 'Megumin-Ready',
+      });
+      setInfo(
+        action === 'save'
+          ? '已保存专属沙箱快照 Megumin-Ready，下次启动将自动快速恢复当前已配环境！'
+          : '已恢复快照 Megumin-Ready。'
+      );
+      await refresh('status');
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function runSandboxSetup() {
     setBusy(true);
@@ -273,10 +352,102 @@ export function MagiskLsposedPanel({
                 </div>
                 <div className="fw-stat-card">
                   <small>Native Bridge / ABI</small>
-                  <strong>{status?.nativeBridge || '原生架构'}</strong>
-                  <span className="ui-badge info">系统属性</span>
+                  <strong>{sandbox?.device?.abi || status?.nativeBridge || '原生架构'}</strong>
+                  {(() => {
+                    const abis = sandbox?.device?.abilist || sandbox?.abilist || [];
+                    const hasArm64 = Array.isArray(abis) && abis.includes('arm64-v8a');
+                    const title = Array.isArray(abis) && abis.length
+                      ? abis.join(', ')
+                      : status?.nativeBridge || '';
+                    return (
+                      <span className="ui-badge info" title={title}>
+                        {hasArm64
+                          ? '支持 ARM64 + x86_64'
+                          : status?.nativeBridge || '系统属性'}
+                      </span>
+                    );
+                  })()}
                 </div>
               </div>
+
+              {sandbox?.profile === 'Megumin-Lab' && (
+                <div className="ui-card">
+                  <div className="ui-card-head">
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                      <HardDriveDownload size={14} style={{ color: 'var(--accent)' }} />
+                      Megumin-Lab 专属沙箱一键配置与快照
+                    </span>
+                    <span className={`ui-badge ${sandbox.readySnapshot ? 'ok' : 'gold'}`}>
+                      {sandbox.readySnapshot ? 'Megumin-Ready 快照就绪' : '可保存就绪快照'}
+                    </span>
+                  </div>
+                  <div style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <small style={{ color: 'var(--dim)', lineHeight: 1.5 }}>
+                      在专属 Megumin-Lab 沙箱中完成 CA、Magisk / LSPosed 与 Frida 配置后，点击“保存就绪快照”，以后每次打开 MEGUMIN 即可数秒热恢复全部环境。
+                    </small>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                      <button
+                        type="button"
+                        className="ui-btn sm"
+                        disabled={busy}
+                        onClick={() => void provisionComponent('adbRoot')}
+                      >
+                        启用 ADB Root
+                      </button>
+                      <button
+                        type="button"
+                        className="ui-btn sm"
+                        disabled={busy}
+                        onClick={() => void provisionComponent('ca')}
+                      >
+                        导入 CA 证书
+                      </button>
+                      <button
+                        type="button"
+                        className="ui-btn sm"
+                        disabled={busy}
+                        onClick={() => void provisionComponent('frida')}
+                      >
+                        部署随包 Frida
+                      </button>
+                      <button
+                        type="button"
+                        className="ui-btn sm"
+                        disabled={busy}
+                        onClick={() => void provisionComponent('magisk')}
+                      >
+                        安装 Magisk 管理器
+                      </button>
+                      <button
+                        type="button"
+                        className="ui-btn sm"
+                        disabled={busy}
+                        onClick={() => void provisionComponent('lsposed')}
+                      >
+                        推送 LSPosed 模块包
+                      </button>
+                      <button
+                        type="button"
+                        className="ui-btn sm success"
+                        disabled={busy}
+                        onClick={() => void manageSnapshot('save')}
+                      >
+                        <Save size={12} /> 保存 Megumin-Ready 快照
+                      </button>
+                      {sandbox.readySnapshot && (
+                        <button
+                          type="button"
+                          className="ui-btn sm primary"
+                          disabled={busy}
+                          onClick={() => void manageSnapshot('load')}
+                        >
+                          <RotateCcw size={12} /> 恢复快照
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
 
               <div className="ui-card">
                 <div className="ui-card-head">
@@ -329,9 +500,11 @@ export function MagiskLsposedPanel({
                           <span className={`ui-badge ${s.ok ? 'ok' : s.skipped ? '' : 'warn'}`}>
                             {s.ok ? '就绪' : s.skipped ? '跳过' : '待手动'}
                           </span>
-                          <small style={{ color: 'var(--dim)', display: 'block', marginTop: 2 }}>
-                            {s.detail}
-                          </small>
+                          {s.detail && (
+                            <small style={{ color: 'var(--dim)', display: 'block', marginTop: 2 }}>
+                              {s.detail}
+                            </small>
+                          )}
                         </div>
                       </div>
                     ))}

@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import {
   Activity,
   Check,
@@ -7,8 +7,10 @@ import {
   Eye,
   FileCode2,
   Play,
+  RefreshCw,
   Save,
   Sparkles,
+  Terminal,
   Zap,
 } from 'lucide-react';
 import { usePrefs } from '../settings';
@@ -156,6 +158,35 @@ export function FridaStudioPanel({
   const [errMsg, setErrMsg] = useState('');
   const [running, setRunning] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [copiedCmd, setCopiedCmd] = useState(false);
+  const [fridaEnv, setFridaEnv] = useState<{
+    fridaPid?: string;
+    fridaBinaryStaged?: boolean | null;
+    adbForward27042?: boolean | null;
+    hostFridaVersion?: string | null;
+    hostFridaPath?: string | null;
+  } | null>(null);
+
+  const hasRealDevice = Boolean(device) && !device?.startsWith('sim-');
+
+  const refreshFridaEnv = useCallback(async () => {
+    if (!client.isLive || !hasRealDevice || !device) {
+      setFridaEnv(null);
+      return;
+    }
+    try {
+      const rec = await client.invokeTool('frameworks.status', { deviceId: device });
+      if (rec.ok && rec.data && typeof rec.data === 'object') {
+        setFridaEnv(rec.data as Record<string, unknown> as typeof fridaEnv);
+      }
+    } catch {
+      // ignore transient status failure
+    }
+  }, [client, device, hasRealDevice]);
+
+  useEffect(() => {
+    void refreshFridaEnv();
+  }, [refreshFridaEnv]);
 
   async function refreshSaved() {
     if (!client.isLive) return;
@@ -310,6 +341,63 @@ export function FridaStudioPanel({
           </button>
         </div>
       </div>
+
+      {/* Live Frida Environment Diagnostics Strip */}
+      {hasRealDevice && fridaEnv && (
+        <div className="doctor-strip">
+          <span className={`doctor-pill ${fridaEnv.fridaPid ? 'ok' : 'warn'}`}>
+            {fridaEnv.fridaPid
+              ? `frida-server 运行中 (PID ${fridaEnv.fridaPid})`
+              : fridaEnv.fridaBinaryStaged
+                ? 'frida-server 已部署但未启动'
+                : '设备未检出 frida-server'}
+          </span>
+          {fridaEnv.hostFridaVersion !== undefined && (
+            <span
+              className={`doctor-pill ${fridaEnv.hostFridaVersion ? 'ok' : 'warn'}`}
+              title={fridaEnv.hostFridaPath || ''}
+            >
+              {fridaEnv.hostFridaVersion
+                ? `本机 Frida CLI v${fridaEnv.hostFridaVersion}`
+                : '本机未安装 frida-tools'}
+            </span>
+          )}
+          {fridaEnv.adbForward27042 !== undefined && fridaEnv.adbForward27042 !== null && (
+            <span className={`doctor-pill ${fridaEnv.adbForward27042 ? 'ok' : ''}`}>
+              {fridaEnv.adbForward27042 ? 'ADB 27042 转发 ✓' : '27042 未转发'}
+            </span>
+          )}
+          <div style={{ marginLeft: 'auto', display: 'flex', gap: 5 }}>
+            {pkg && (
+              <button
+                type="button"
+                className="ui-btn sm"
+                title="复制在本机终端执行的 Frida 命令（请先将脚本保存为 script.js）"
+                onClick={() => {
+                  const cmd =
+                    injectMode === 'spawn'
+                      ? `frida -D ${device} -f ${pkg} -l script.js`
+                      : `frida -D ${device} -n ${pkg} -l script.js`;
+                  void navigator.clipboard.writeText(cmd);
+                  setCopiedCmd(true);
+                  window.setTimeout(() => setCopiedCmd(false), 1600);
+                }}
+              >
+                {copiedCmd ? <Check size={11} /> : <Terminal size={11} />}
+                {copiedCmd ? '已复制命令' : '复制 Frida CLI 命令'}
+              </button>
+            )}
+            <button
+              type="button"
+              className="ui-btn sm icon-only"
+              title="刷新 Frida 运行环境状态"
+              onClick={() => void refreshFridaEnv()}
+            >
+              <RefreshCw size={11} />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Draft Notification Banner from AI / Static Codex / ELF */}
       {draft && (

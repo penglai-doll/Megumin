@@ -25,7 +25,9 @@ fn workspace_id(ctx: &ToolContext) -> String {
 }
 struct Running {
     _lock: std::fs::File,
+    id: String,
     port: u16,
+    tunnel_port: u16,
     cancel: CancellationToken,
     task: tokio::task::JoinHandle<()>,
     binding: Option<ProxyBinding>,
@@ -37,6 +39,9 @@ pub struct Traffic {
     flows: Arc<RwLock<VecDeque<Captured>>>,
     run: Arc<Mutex<Option<Running>>>,
     link: SynergyCoordinator,
+    kernel: std::sync::Weak<megumin_core::MeguminKernel>,
+    adb: AdbClient,
+    last_tunnel_port: Arc<std::sync::atomic::AtomicU16>,
 }
 impl Traffic {
     pub fn new(dir: PathBuf, link: SynergyCoordinator) -> Self {
@@ -45,7 +50,14 @@ impl Traffic {
             flows: Default::default(),
             run: Default::default(),
             link,
+            kernel: Default::default(),
+            adb: AdbClient::default(),
+            last_tunnel_port: Default::default(),
         }
+    }
+    pub fn with_kernel(mut self, kernel: &Arc<megumin_core::MeguminKernel>) -> Self {
+        self.kernel = Arc::downgrade(kernel);
+        self
     }
     pub async fn bind_session(&self, id: &str) -> Result<()> {
         let state = self.run.lock().await;
@@ -55,17 +67,60 @@ impl Traffic {
     }
     async fn start(&self, a: &Value, c: &ToolContext) -> Result<Value> {
         let mut guard = self.run.lock().await;
-        ensure!(guard.is_none(), "proxy already running");
+        let auto = a["autoConfigureAdbProxy"] == true;
+        let device = a["deviceId"]
+            .as_str()
+            .filter(|s| !s.is_empty() && !s.starts_with("sim-"));
+        if let Some(run) = guard.as_mut() {
+            ensure!(
+                a["reuse"] == true && !run.task.is_finished(),
+                "proxy already running"
+            );
+            let mut restore_warning = None;
+            if let (true, Some(device)) = (auto, device) {
+                if let Some(binding) = &run.binding {
+                    ensure!(binding.device == device, "代理已绑定到另一台设备");
+                } else {
+                    restore_warning = self.recover().await?;
+                    run.binding = Some(self.configure_device(device, run.port).await?);
+                }
+            }
+            return Ok(
+                json!({"active":true,"started":false,"captureId":run.id,"port":run.port,"tunnelPort":run.tunnel_port,
+                "adbProxyConfigured":device.is_some_and(|d| run.binding.as_ref().is_some_and(|b| b.device==d)),
+                "restoreWarning":restore_warning,"warning":(auto && device.is_none()).then_some("本机代理已启动，请选择在线 ADB 设备")}),
+            );
+        }
         let port = u16::try_from(
             a["port"]
                 .as_u64()
                 .unwrap_or(c.settings.runtime.proxy_port as u64),
         )?;
-        let listener = TcpListener::bind(("127.0.0.1", port)).await?;
+        let explicit_listener = if port == 0 {
+            None
+        } else {
+            Some(TcpListener::bind(("127.0.0.1", port)).await?)
+        };
+        // Claim the previous tunnel first when the HTTP listener can use any free port.
+        let preferred = self
+            .last_tunnel_port
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let tunnels = match TcpListener::bind(("127.0.0.1", preferred)).await {
+            Ok(listener) => listener,
+            Err(e) if preferred != 0 && e.kind() == std::io::ErrorKind::AddrInUse => {
+                TcpListener::bind(("127.0.0.1", 0)).await?
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let listener = match explicit_listener {
+            Some(l) => l,
+            None => TcpListener::bind(("127.0.0.1", 0)).await?,
+        };
         let port = listener.local_addr()?.port();
         let ca = Authority::load(&self.dir)?;
         let lock = self.profile_lock()?;
-        self.recover().await?;
+        let restore_warning = self.recover().await?;
+        let tunnel_port = tunnels.local_addr()?.port();
         let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         if let Some(pem) = a["upstreamCaPem"].as_str() {
             roots.add(CertificateDer::from_pem_slice(pem.as_bytes())?)?;
@@ -80,24 +135,22 @@ impl Traffic {
         let cancel = CancellationToken::new();
         let proxy = proxy::prepare(
             listener,
+            tunnels,
+            a["upstreamProxy"].as_str(),
             ca,
             config,
             &a["testHosts"],
             Capture::new(self, c, session.clone(), cancel.clone()),
             cancel.clone(),
         )?;
-        let binding = if a["autoConfigureAdbProxy"] == true {
-            let adb = AdbClient::default();
-            let b = adb.plan_proxy(string_arg(a, "deviceId")?, port).await?;
-            let mut journal = tempfile::NamedTempFile::new_in(&self.dir)?;
-            serde_json::to_writer(journal.as_file_mut(), &b)?;
-            journal.as_file().sync_all()?;
-            journal.persist(self.dir.join("proxy-restore.json"))?;
-            adb.apply_proxy(&b).await?;
-            Some(b)
+        let binding = if let (true, Some(device)) = (auto, device) {
+            Some(self.configure_device(device, port).await?)
         } else {
             None
         };
+        let configured = binding.is_some();
+        let warning = (auto && !configured)
+            .then_some("本机代理已启动。选择在线 ADB 设备后可配置 Android 系统代理。");
         self.flows.write().clear();
         let task = tokio::spawn(proxy);
         if let Some(workspace) = &c.active {
@@ -108,19 +161,132 @@ impl Traffic {
             tokio::spawn(async move {
                 tokio::select! {
                     _ = stopped.cancelled() => {}
-                    _ = closed.cancelled() => { let _ = traffic.stop_matching(None,Some(&owner)).await; }
+                    _ = closed.cancelled() => {
+                        let follow_active = owner.read().is_empty() && traffic.kernel.upgrade().is_some_and(|k|k.active().is_some());
+                        if !follow_active { let _ = traffic.stop_matching(None,None,Some(&owner)).await; }
+                    }
                 }
             });
         }
+        self.last_tunnel_port
+            .store(tunnel_port, std::sync::atomic::Ordering::Relaxed);
+        let capture_id = id("capture");
         *guard = Some(Running {
+            id: capture_id.clone(),
             _lock: lock,
+            tunnel_port,
             port,
             cancel,
             task,
             binding,
             session,
         });
-        Ok(json!({"port":port,"address":"127.0.0.1","active":true}))
+        Ok(
+            json!({"port":port,"tunnelPort":tunnel_port,"address":"127.0.0.1","active":true,"started":true,"captureId":capture_id,"adbProxyConfigured":configured,"warning":warning,"restoreWarning":restore_warning}),
+        )
+    }
+    async fn diagnose(&self, a: &Value, c: &ToolContext) -> Result<Value> {
+        let (port, tunnel, bound) = self
+            .run
+            .lock()
+            .await
+            .as_ref()
+            .filter(|r| !r.task.is_finished())
+            .map(|r| {
+                (
+                    Some(r.port),
+                    Some(r.tunnel_port),
+                    r.binding.as_ref().map(|b| b.device.clone()),
+                )
+            })
+            .unwrap_or_default();
+        let ca = Authority::load(&self.dir)?;
+        let hash = ca.subject_hash_old()?;
+        let mut issues = Vec::new();
+        let mut advice = Vec::new();
+        let mut reverse = None;
+        let mut setting = None;
+        let mut trust = (None, None);
+        if port.is_none() {
+            issues.push("本机抓包代理尚未启动".into());
+            advice.push("先启动抓包，再在设备上发起测试请求");
+        }
+        let requested = a["deviceId"].as_str().or(bound.as_deref());
+        let owned = if let Some(emu) = self
+            .kernel
+            .upgrade()
+            .and_then(|k| k.plugin::<megumin_emulator::Emulator>("plugin.emulator"))
+        {
+            emu.owned_endpoint(requested).await
+        } else {
+            None
+        };
+        let device = requested.or_else(|| owned.as_ref().map(|(s, _)| s.as_str()));
+        let tunnel_active = owned
+            .as_ref()
+            .and_then(|(_, v)| v.as_ref())
+            .is_some_and(|v| tunnel.is_some_and(|p| v == &format!("http://127.0.0.1:{p}")));
+        if let Some(id) = device.filter(|s| !s.is_empty() && !s.starts_with("sim-")) {
+            ensure!(megumin_dynamic::screen::local_device(id), "设备序列号无效");
+            match self.adb.proxy_state(id, port).await {
+                Ok((actual, rev)) => {
+                    if !tunnel_active
+                        && let Some(p) = port
+                        && (actual != format!("127.0.0.1:{p}") || rev == Some(false))
+                    {
+                        issues.push("Android 系统代理或 ADB reverse 未指向当前抓包端口".into());
+                        advice.push("若使用 Android 系统代理，请选择此设备并启用自动配置");
+                    }
+                    setting = Some(actual);
+                    reverse = rev;
+                    trust = megumin_emulator::certificate_trust(c, id, &ca.pem, &hash).await;
+                    if !tunnel_active && trust.0 != Some(true) && trust.1 != Some(true) {
+                        issues.push("尚未确认设备信任本次抓包 CA".into());
+                        advice.push("检查设备安全设置、测试应用的信任配置及系统时间");
+                    }
+                }
+                Err(e) => {
+                    issues.push(format!("读取设备代理失败：{e:#}"));
+                    advice.push("核对 ADB 连接及设备授权");
+                }
+            }
+        } else {
+            issues.push("未选择在线 ADB 设备".into());
+            advice.push("在设备列表选择要诊断的模拟器或测试机");
+        }
+        let native: Vec<_> = c
+            .active
+            .as_ref()
+            .map(|w| {
+                w.snapshot
+                    .read()
+                    .files
+                    .iter()
+                    .map(|f| f.path.as_str())
+                    .filter(|p| p.ends_with("/libapp_lib.so") || p.ends_with("/libflutter.so"))
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !native.is_empty() {
+            issues.push("APK 含已知原生运行库，部分请求可能忽略 Android 系统代理".into());
+            advice.push("可用 Megumin-Lab 启动参数 -http-proxy 观察 TCP 连接。HTTPS 内容可见性取决于应用与代理配置");
+        }
+        Ok(
+            json!({"proxyActive":port.is_some(),"proxyPort":port,"adbReverseActive":reverse,"deviceHttpProxy":setting,
+            "deviceId":device,"caHash":hash,"caSystemTrusted":trust.0,"caUserTrusted":trust.1,
+            "emulatorHttpProxyActive":tunnel_active,"emulatorHttpProxyHint":tunnel.map(|p|format!("-http-proxy http://127.0.0.1:{p}")),"nativeLibraries":native,
+            "issues":issues,"recommendations":advice}),
+        )
+    }
+    async fn configure_device(&self, device: &str, port: u16) -> Result<ProxyBinding> {
+        let binding = self.adb.plan_proxy(device, port).await?;
+        let mut journal = tempfile::NamedTempFile::new_in(&self.dir)?;
+        serde_json::to_writer(journal.as_file_mut(), &binding)?;
+        journal.as_file().sync_all()?;
+        journal.persist(self.dir.join("proxy-restore.json"))?;
+        self.adb.apply_proxy(&binding).await?;
+        Ok(binding)
     }
     fn profile_lock(&self) -> Result<std::fs::File> {
         let lock = std::fs::OpenOptions::new()
@@ -133,46 +299,64 @@ impl Traffic {
             .context("another capture owns this profile")?;
         Ok(lock)
     }
-    async fn recover(&self) -> Result<()> {
+    async fn recover(&self) -> Result<Option<String>> {
         let path = self.dir.join("proxy-restore.json");
         match std::fs::read(&path) {
             Ok(bytes) => {
-                let binding = serde_json::from_slice(&bytes)?;
-                AdbClient::default().restore_proxy(&binding).await?;
+                let binding: ProxyBinding = serde_json::from_slice(&bytes)?;
+                if let Err(err) = self.adb.restore_proxy(&binding).await {
+                    let offline = self.adb.online(&binding.device).await;
+                    if matches!(offline, Ok(false))
+                        || offline.is_err()
+                            && err.chain().any(|e| {
+                                e.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                                    e.kind() == std::io::ErrorKind::ConnectionRefused
+                                })
+                            })
+                    {
+                        std::fs::remove_file(path)?;
+                        return Ok(Some(format!(
+                            "设备 {} 已离线，未能恢复代理。重新连接后请核对原值 {}，并检查 reverse 端口 {}。",
+                            binding.device, binding.previous, binding.port
+                        )));
+                    }
+                    return Err(err);
+                }
                 std::fs::remove_file(path)?
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        Ok(())
+        Ok(None)
     }
     pub async fn stop(&self) -> Result<Value> {
-        self.stop_owned(None).await
-    }
-    async fn stop_owned(&self, expected_session: Option<&str>) -> Result<Value> {
-        self.stop_matching(expected_session, None).await
+        self.stop_matching(None, None, None).await
     }
     async fn stop_matching(
         &self,
         expected_session: Option<&str>,
+        capture_id: Option<&str>,
         owner: Option<&Arc<RwLock<String>>>,
     ) -> Result<Value> {
         let mut state = self.run.lock().await;
         let Some(run) = state.as_mut() else {
             if owner.is_none()
+                && capture_id.is_none()
                 && expected_session.is_none()
                 && self.dir.join("proxy-restore.json").exists()
             {
                 let _lock = self.profile_lock()?;
-                self.recover().await?;
+                return Ok(json!({"active":false,"restoreWarning":self.recover().await?}));
             }
             return Ok(json!({"active":false}));
         };
-        if owner.is_some_and(|capture| !Arc::ptr_eq(capture, &run.session))
+        if capture_id.is_some_and(|id| id != run.id)
+            || owner.is_some_and(|capture| !Arc::ptr_eq(capture, &run.session))
             || expected_session.is_some_and(|expected| *run.session.read() != expected)
         {
             return Ok(json!({"active":true,"stopped":false}));
         }
+        let mut run = state.take().unwrap();
         run.cancel.cancel();
         if !run.task.is_finished()
             && tokio::time::timeout(std::time::Duration::from_secs(2), &mut run.task)
@@ -182,23 +366,26 @@ impl Traffic {
             run.task.abort();
             let _ = (&mut run.task).await;
         }
-        if run.binding.is_some() {
+        let warning = if run.binding.is_some() || self.dir.join("proxy-restore.json").is_file() {
             self.recover()
                 .await
-                .context("抓包已停止，设备代理尚未恢复，请重新连接后再点停止")?;
-        }
-        state.take();
-        Ok(json!({"active":false}))
+                .unwrap_or_else(|e| Some(format!("设备代理恢复失败：{e:#}")))
+        } else {
+            None
+        };
+        Ok(json!({"active":false,"restoreWarning":warning}))
     }
-    fn get(&self, id: &str, ws: &str) -> Result<Value> {
+    fn get(&self, id: &str, ws: &str, all: bool) -> Result<Value> {
         let mut result = self
             .flows
             .read()
             .iter()
-            .find(|v| v.meta["id"] == id && v.meta["workspaceId"] == ws)
+            .find(|v| v.meta["id"] == id && (all || v.meta["workspaceId"] == ws))
             .map(Captured::detail)
             .context("unknown flow")?;
-        let links = self.link.lookup(Some(id), ws);
+        let links = self
+            .link
+            .lookup(Some(id), result["workspaceId"].as_str().unwrap_or(ws));
         result["correlationIds"] = json!(
             links
                 .iter()
@@ -229,24 +416,27 @@ impl MeguminPlugin for Traffic {
     fn tools(&self) -> Vec<ToolDescriptor> {
         let s = json!({"type":"string"});
         let n = json!({"type":"integer"});
-        let id = json!({"id":s});
-        [("start_proxy","Start loopback capture","DynamicInstrument",json!({"port":n,"sessionId":s,"deviceId":s,"autoConfigureAdbProxy":{"type":"boolean"},"upstreamCaPem":s,"testHosts":{"type":"array","items":{"type":"string"}}}),vec![]),
-    ("stop_proxy","Stop capture and restore the device","DynamicInstrument",json!({"sessionId":s}),vec![]),("status","Read proxy status","DynamicObserve",json!({}),vec![]),
-    ("list_flows","Captured requests and WebSocket frames","DynamicObserve",json!({"host":s,"method":s,"status":n,"mime":s,"limit":n}),vec![]),
+        let id = json!({"id":s,"allWorkspaces":{"type":"boolean"}});
+        [("start_proxy","Start loopback capture","DynamicInstrument",json!({"port":n,"sessionId":s,"deviceId":s,"autoConfigureAdbProxy":{"type":"boolean"},"upstreamCaPem":s,"upstreamProxy":s,"reuse":{"type":"boolean"},"testHosts":{"type":"array","items":{"type":"string"}}}),vec![]),
+    ("stop_proxy","Stop capture and restore the device","DynamicInstrument",json!({"sessionId":s,"captureId":s}),vec![]),("status","Read proxy status","DynamicObserve",json!({}),vec![]),
+    ("diagnose","实时诊断抓包代理与设备信任状态","DynamicObserve",json!({"deviceId":s}),vec![]),
+    ("list_flows","Captured requests and WebSocket frames","DynamicObserve",json!({"host":s,"method":s,"status":n,"mime":s,"limit":n,"allWorkspaces":{"type":"boolean"}}),vec![]),
     ("get_flow","Read headers and bounded body previews","DynamicObserve",id.clone(),vec!["id"]),("export_ca","Export public test CA","DynamicObserve",json!({}),vec![]),
     ("install_ca_device","将公开 CA 复制到设备并打开证书设置","DynamicInstrument",json!({"deviceId":s}),vec!["deviceId"]),
-    ("export_har","Export captured request metadata and body previews","DynamicObserve",json!({}),vec![]),
-    ("export_curl","Export a quoted request command","DynamicObserve",id.clone(),vec!["id"]),("replay_flow","Repeat a captured read-only test request","DynamicInstrument",id,vec!["id"])]
+    ("export_har","Export captured request metadata and body previews","DynamicObserve",json!({"allWorkspaces":{"type":"boolean"}}),vec![]),
+    ("export_curl","Export a quoted request command","DynamicObserve",id.clone(),vec!["id"]),("replay_flow","Repeat a captured read-only test request","DynamicInstrument",json!({"id":s}),vec!["id"])]
     .into_iter().map(|(i,d,p,arg,r)|tool(ID,&format!("traffic.{i}"),d,"dynamic",p,arg,&r)).collect()
     }
     async fn invoke_tool(&self, id: &str, a: Value, c: &ToolContext) -> Result<Value> {
         let ws = workspace_id(c);
+        let all = a["allWorkspaces"] == true;
         match id {
             "traffic.start_proxy" => self.start(&a, c).await,
-            "traffic.stop_proxy" => self.stop_owned(a["sessionId"].as_str()).await,
+            "traffic.stop_proxy" => self.stop_matching(a["sessionId"].as_str(),a["captureId"].as_str(),None).await,
+            "traffic.diagnose" => self.diagnose(&a, c).await,
             "traffic.status" => Ok(self.run.lock().await.as_ref().map_or(
                 json!({"active":false}),
-                |r| json!({"active":!r.task.is_finished(),"port":r.port}),
+                |r| json!({"active":!r.task.is_finished(),"port":r.port,"tunnelPort":r.tunnel_port,"deviceId":r.binding.as_ref().map(|b|&b.device)}),
             )),
             "traffic.install_ca_device" => {
                 let ca = Authority::load(&self.dir)?;
@@ -259,7 +449,7 @@ impl MeguminPlugin for Traffic {
                 self.flows
                     .read()
                     .iter()
-                    .filter(|f| f.meta["workspaceId"] == ws
+                    .filter(|f| (all || f.meta["workspaceId"] == ws)
                         && ["host", "method", "status", "mime"]
                             .iter()
                             .all(|k| a.get(k).is_none_or(|v| v == &f.meta[k])))
@@ -267,22 +457,22 @@ impl MeguminPlugin for Traffic {
                     .map(|f| &f.meta)
                     .collect::<Vec<_>>()
             )),
-            "traffic.get_flow" => self.get(string_arg(&a, "id")?, &ws),
+            "traffic.get_flow" => self.get(string_arg(&a, "id")?, &ws, all),
             "traffic.export_har" => {
-                let rows=self.flows.read().iter().filter(|r|r.meta["workspaceId"]==ws&&r.meta["protocol"]!="websocket").map(|f|{let v=f.detail();json!({"startedDateTime":v["timestamp"],"time":v["durationMs"],"request":{"method":v["method"],"url":v["url"],"httpVersion":"HTTP/1.1","headers":v["requestHeaders"],"queryString":[],"cookies":[],"headersSize":-1,"bodySize":v["requestBody"]["bytes"]},"response":{"status":v["status"],"statusText":"","httpVersion":"HTTP/1.1","headers":v["responseHeaders"],"cookies":[],"redirectURL":"","headersSize":-1,"bodySize":v["responseBody"]["bytes"],"content":{"size":v["responseBody"]["bytes"],"mimeType":v["mime"],"text":v["responseBody"]["base64"],"encoding":"base64"}},"cache":{},"timings":{"send":0,"wait":v["waitMs"],"receive":v["durationMs"].as_f64().unwrap_or(0.0)-v["waitMs"].as_f64().unwrap_or(0.0)}})}).collect::<Vec<_>>();
+                let rows=self.flows.read().iter().filter(|r|(all || r.meta["workspaceId"]==ws)&&r.meta["protocol"]!="websocket").map(|f|{let v=f.detail();json!({"startedDateTime":v["timestamp"],"time":v["durationMs"],"request":{"method":v["method"],"url":v["url"],"httpVersion":"HTTP/1.1","headers":v["requestHeaders"],"queryString":[],"cookies":[],"headersSize":-1,"bodySize":v["requestBody"]["bytes"]},"response":{"status":v["status"],"statusText":"","httpVersion":"HTTP/1.1","headers":v["responseHeaders"],"cookies":[],"redirectURL":"","headersSize":-1,"bodySize":v["responseBody"]["bytes"],"content":{"size":v["responseBody"]["bytes"],"mimeType":v["mime"],"text":v["responseBody"]["base64"],"encoding":"base64"}},"cache":{},"timings":{"send":0,"wait":v["waitMs"],"receive":v["durationMs"].as_f64().unwrap_or(0.0)-v["waitMs"].as_f64().unwrap_or(0.0)}})}).collect::<Vec<_>>();
                 Ok(
                     json!({"log":{"version":"1.2","creator":{"name":"MEGUMIN","version":env!("CARGO_PKG_VERSION")},"entries":rows}}),
                 )
             }
             "traffic.export_curl" => {
-                let v = self.get(string_arg(&a, "id")?, &ws)?;
+                let v = self.get(string_arg(&a, "id")?, &ws, all)?;
                 let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
                 Ok(
                     json!({"command":format!("curl -X {} -- {}",quote(v["method"].as_str().unwrap_or("GET")),quote(v["url"].as_str().unwrap_or("")))}),
                 )
             }
             "traffic.replay_flow" => {
-                let v = self.get(string_arg(&a, "id")?, &ws)?;
+                let v = self.get(string_arg(&a, "id")?, &ws, false)?;
                 let method = v["method"].as_str().unwrap_or("");
                 ensure!(
                     matches!(method, "GET" | "HEAD"),

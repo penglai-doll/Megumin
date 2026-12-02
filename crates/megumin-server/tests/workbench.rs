@@ -686,3 +686,384 @@ async fn enabling_elf_after_load_builds_native_cache_on_demand() {
     assert!(list.ok, "{}", list.summary);
     assert_eq!(list.data.unwrap()["functions"][0]["address"], "0x400");
 }
+
+#[tokio::test]
+async fn proxy_started_before_load_tracks_the_active_tab() -> Result<()> {
+    let k = new_kernel()?;
+    k.set_mode(PermissionMode::Interactive);
+    let start = k
+        .invoke(ToolCallSource::Ui, "traffic.start_proxy", json!({"port":0}))
+        .await;
+    let port = start.data.context("start capture")?["port"]
+        .as_u64()
+        .unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))?)
+        .build()?;
+    let tcp = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let url = format!("http://{}/", tcp.local_addr()?);
+    let origin = tokio::spawn(async move {
+        axum::serve(
+            tcp,
+            axum::Router::new().route("/", axum::routing::get(|| async { "ok" })),
+        )
+        .await
+    });
+    assert_eq!(client.get(&url).send().await?.text().await?, "ok");
+    let first = k.load("first.apk", support::apk()).await?;
+    assert_eq!(client.get(&url).send().await?.text().await?, "ok");
+    let second = k.load("second.apk", support::apk()).await?;
+    assert_ne!(first.id, second.id);
+    assert_eq!(client.get(&url).send().await?.text().await?, "ok");
+    let all = k
+        .invoke(
+            ToolCallSource::Ui,
+            "traffic.list_flows",
+            json!({"allWorkspaces":true}),
+        )
+        .await
+        .data
+        .unwrap();
+    assert_eq!(all.as_array().unwrap().len(), 3);
+    let early = &all
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["workspaceId"] == "")
+        .unwrap()["id"];
+    assert!(
+        k.invoke(
+            ToolCallSource::Ui,
+            "traffic.get_flow",
+            json!({"id":early,"allWorkspaces":true})
+        )
+        .await
+        .ok
+    );
+    assert!(
+        !k.invoke(ToolCallSource::Ui, "traffic.get_flow", json!({"id":early}))
+            .await
+            .ok
+    );
+    for id in [first.id, second.id] {
+        k.activate_workspace(&id).await?;
+        let rows = k
+            .invoke(ToolCallSource::Ui, "traffic.list_flows", json!({}))
+            .await
+            .data
+            .unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["workspaceId"], id);
+    }
+    megumin_server::shutdown_dynamic(&k).await?;
+    origin.abort();
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated empty ADB server and the full Android SDK sandbox"]
+async fn private_lab_boot_tunnel_and_owned_shutdown() -> Result<()> {
+    let port = std::env::var("ANDROID_ADB_SERVER_PORT")?.parse::<u16>()?;
+    ensure!(
+        port != 5037 && std::env::var_os("MEGUMIN_PRIVATE_LAB_TEST").is_some(),
+        "需要独立测试 ADB 服务"
+    );
+    let adb = megumin_dynamic::adb::AdbClient::default();
+    ensure!(adb.devices().await?.is_empty(), "测试 ADB 必须为空");
+    let k = new_kernel()?;
+    k.set_mode(PermissionMode::Interactive);
+    let cfg = k.settings.get().unwrap().directory();
+    let status = k
+        .invoke(ToolCallSource::Ui, "emulator.sandbox_status", json!({}))
+        .await;
+    ensure!(
+        status.data.is_some_and(|v| v["bundled"] == true),
+        "私有 QA 需要先发现便携沙箱"
+    );
+    let r = k
+        .invoke(ToolCallSource::Ui, "traffic.start_proxy", json!({"port":0}))
+        .await;
+    ensure!(r.ok, "{}", r.summary);
+    let r = k
+        .invoke(
+            ToolCallSource::Ui,
+            "emulator.quick_launch",
+            json!({"startProxy":true}),
+        )
+        .await;
+    let result = async {
+        ensure!(
+            r.ok,
+            "{}: {}",
+            r.summary,
+            std::fs::read_to_string(cfg.join("emulator.log"))
+                .unwrap_or_default()
+                .lines()
+                .rev()
+                .take(8)
+                .collect::<Vec<_>>()
+                .join(" / ")
+        );
+        let run = r.data.unwrap();
+        let serial = string_arg(&run, "deviceId")?;
+        let p: u16 = serial
+            .strip_prefix("emulator-")
+            .context("AVD serial")?
+            .parse()?;
+        ensure!(
+            (5580..=5680).contains(&p)
+                && run["started"] == true
+                && run["installed"] == false
+                && run["proxyPort"].is_number(),
+            "unexpected launch {run}"
+        );
+        let info = k
+            .invoke(
+                ToolCallSource::Ui,
+                "emulator.sandbox_status",
+                json!({"deviceId":serial}),
+            )
+            .await;
+        let v = info.data.context(info.summary)?;
+        ensure!(
+            v["device"]["booted"] == true
+                && v["device"]["abi"] == "x86_64"
+                && v["device"]["abilist"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|x| x == "arm64-v8a")),
+            "guest properties {v}"
+        );
+        let reused = k
+            .invoke(
+                ToolCallSource::Ui,
+                "emulator.quick_launch",
+                json!({"startProxy":true}),
+            )
+            .await;
+        let reused = reused.data.context(reused.summary)?;
+        ensure!(
+            reused["deviceId"] == serial
+                && reused["started"] == false
+                && reused["proxyPort"] == run["proxyPort"],
+            "failed to reuse {reused}"
+        );
+        let setup = k
+            .invoke(
+                ToolCallSource::Ui,
+                "emulator.setup_sandbox",
+                json!({"deviceId":serial}),
+            )
+            .await;
+        let setup = setup.data.context(setup.summary)?;
+        ensure!(
+            setup["owned"] == true,
+            "guest ownership could not be confirmed: {setup}"
+        );
+        let after = k
+            .invoke(
+                ToolCallSource::Ui,
+                "emulator.sandbox_status",
+                json!({"deviceId":serial}),
+            )
+            .await;
+        let after = after.data.context(after.summary)?;
+        ensure!(
+            after["device"]["adbRoot"] == true && after["device"]["fridaBinaryStaged"] == true,
+            "sandbox setup: {setup}"
+        );
+        if after["readySnapshot"] != true {
+            let saved = k
+                .invoke(
+                    ToolCallSource::Ui,
+                    "emulator.snapshot",
+                    json!({"deviceId":serial,"action":"save","name":"Megumin-Ready"}),
+                )
+                .await;
+            ensure!(saved.ok, "{}", saved.summary);
+        }
+        println!(
+            "guest {}, ABI {}, tunnel port {}, booted {}, reused",
+            serial, v["device"]["abilist"], run["proxyPort"], v["device"]["booted"]
+        );
+        Ok::<_, anyhow::Error>(p)
+    }
+    .await;
+    megumin_server::shutdown_dynamic(&k).await?;
+    let p = result?;
+    ensure!(
+        tokio::net::TcpStream::connect(("127.0.0.1", p))
+            .await
+            .is_err(),
+        "owned emulator still listening"
+    );
+    let restored = async {
+        let boot = k.invoke(ToolCallSource::Ui, "emulator.launch", json!({"profile":"Megumin-Lab","headless":true})).await;
+        let boot = boot.data.context(boot.summary).context("重新启动专属沙箱")?;
+        ensure!(boot["status"] == "booted" && boot["snapshotLoaded"] == true, "warm boot result: {boot}");
+        let serial = string_arg(&boot, "deviceId")?;
+        let start = k.invoke(ToolCallSource::Ui, "traffic.start_proxy", json!({"port":0,"deviceId":serial,"autoConfigureAdbProxy":true})).await;
+        let start = start.data.context(start.summary).context("配置沙箱代理")?;
+        ensure!(start["adbProxyConfigured"] == true, "system proxy: {start}");
+        let status = k.invoke(ToolCallSource::Ui, "traffic.diagnose", json!({"deviceId":serial})).await;
+        let status = status.data.context(status.summary)?;
+        let port = u16::try_from(start["port"].as_u64().context("代理端口")?)?;
+        ensure!(status["adbReverseActive"] == true && status["deviceHttpProxy"] == format!("127.0.0.1:{port}"), "diagnostics: {status}");
+
+        let origin = tokio::net::TcpListener::bind(("127.0.0.1",0)).await?;
+        let host = origin.local_addr()?;
+        let replies = axum::Router::new()
+            .route("/private-qa", axum::routing::get(|| async { "megumin-local-ok" }))
+            .route("/audit", axum::routing::get(|| async { "megumin-local-ok" }));
+        let server = tokio::spawn(async move { axum::serve(origin, replies).await });
+        let dir = k.invoke(ToolCallSource::Ui, "emulator.sandbox_status", json!({})).await.data.context("sandbox directory")?;
+        let adb = std::path::Path::new(string_arg(&dir, "sandboxDir")?)
+            .join("sdk/platform-tools").join(if cfg!(windows) { "adb.exe" } else { "adb" });
+        if let Some(fixture) = std::env::var_os("MEGUMIN_LAB_QA_APK") {
+            exercise_android_fixture(&k, serial, &adb, host.port(), port, std::path::Path::new(&fixture)).await.context("Java 样本验收")?;
+        } else {
+            let shell = format!("(printf 'GET http://{host}/private-qa HTTP/1.1\\r\\nHost: {host}\\r\\nConnection: close\\r\\n\\r\\n'; sleep 1) | toybox timeout 8 toybox nc -w 8 127.0.0.1 {port}");
+            let probe = tokio::process::Command::new(&adb).args(["-s", serial, "shell", &shell]).kill_on_drop(true).output();
+            let reply = tokio::time::timeout(Duration::from_secs(15), probe).await.context("等待设备 HTTP 请求完成")??;
+            let body = String::from_utf8_lossy(&reply.stdout);
+            ensure!(body.contains("megumin-local-ok"), "guest HTTP: {body} {}", String::from_utf8_lossy(&reply.stderr));
+            let flows = k.invoke(ToolCallSource::Ui, "traffic.list_flows", json!({})).await.data.context("guest flows")?;
+            ensure!(flows.as_array().unwrap().iter().any(|f| f["path"] == "/private-qa" && f["status"] == 200), "missing guest flow");
+        }
+        server.abort();
+        let stop = k.invoke(ToolCallSource::Ui, "traffic.stop_proxy", json!({})).await;
+        ensure!(stop.data.is_some_and(|d| d["restoreWarning"].is_null()), "{}", stop.summary);
+        let actual = tokio::process::Command::new(adb).args(["-s",serial,"shell","settings","get","global","http_proxy"]).output().await?;
+        ensure!(matches!(String::from_utf8_lossy(&actual.stdout).trim(), "" | "null" | ":0"), "guest proxy not restored");
+        println!("verified Ready snapshot restore, guest HTTP 200 and Android proxy recovery");
+        Ok::<_, anyhow::Error>(())
+    }.await;
+    megumin_server::shutdown_dynamic(&k).await?;
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        while tokio::net::TcpStream::connect(("127.0.0.1", p))
+            .await
+            .is_ok()
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    ensure!(closed.is_ok(), "QEMU 仍占用专属端口");
+    restored
+}
+
+async fn exercise_android_fixture(
+    k: &megumin_server::MeguminKernel,
+    serial: &str,
+    adb: &std::path::Path,
+    origin: u16,
+    proxy: u16,
+    apk: &std::path::Path,
+) -> Result<()> {
+    let ws = k.load("device-fixture.apk", std::fs::read(apk)?).await?;
+    ensure!(
+        ws.summary.package_name == "io.megumin.qa",
+        "需要 scripts/test-sandbox-device.py 生成的 QA 样本"
+    );
+    let installed = k
+        .invoke(
+            ToolCallSource::Ui,
+            "emulator.quick_launch",
+            json!({"deviceId":serial,"workspaceId":ws.id}),
+        )
+        .await;
+    let installed = installed.data.context(installed.summary)?;
+    ensure!(
+        installed["installed"] == true && installed["started"] == false,
+        "install: {installed}"
+    );
+    println!("Installed QA APK {}", ws.summary.package_name);
+    // This fixture exposes Sample directly and deliberately has no launcher filter.
+    let started = tokio::process::Command::new(adb)
+        .args([
+            "-s",
+            serial,
+            "shell",
+            "am",
+            "start",
+            "-W",
+            "-n",
+            "io.megumin.qa/.Sample",
+            "--ei",
+            "origin",
+            &origin.to_string(),
+            "--ei",
+            "proxy",
+            &proxy.to_string(),
+        ])
+        .output()
+        .await?;
+    ensure!(
+        started.status.success() && String::from_utf8_lossy(&started.stdout).contains("Status: ok"),
+        "QA activity: {}",
+        String::from_utf8_lossy(&started.stdout)
+    );
+    let attached = k
+        .invoke(
+            ToolCallSource::Ui,
+            "dynamic.attach",
+            json!({"deviceId":serial}),
+        )
+        .await;
+    let attached = attached.data.context(attached.summary)?;
+    ensure!(
+        attached["packageName"] == "io.megumin.qa"
+            && attached["pid"].as_u64().is_some_and(|p| p > 0),
+        "attach: {attached}"
+    );
+    println!("Attached QA PID {}", attached["pid"]);
+    let mut last_observation = String::new();
+    let polling =
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let rows = k
+                    .invoke(ToolCallSource::Ui, "traffic.list_flows", json!({}))
+                    .await
+                    .data
+                    .context("capture")?;
+                let logs = k
+                    .invoke(
+                        ToolCallSource::Ui,
+                        "sysmon.stream_logcat",
+                        json!({"sessionId":attached["sessionId"],"tag":"MeguminFixture"}),
+                    )
+                    .await;
+                let logs = logs.data.context(logs.summary)?;
+                if rows.as_array().unwrap().iter().any(|f| {
+                    f["path"] == "/audit" && f["status"] == 200 && f["workspaceId"] == ws.id
+                }) && logs.as_array().unwrap().iter().any(|r| {
+                    r["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("accepted http megumin-local-ok"))
+                }) {
+                    break;
+                }
+                last_observation =
+                    format!("flows={} logcat={}", rows.as_array().unwrap().len(), logs);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+    polling.with_context(|| {
+        format!("QA Java HTTP 和目标 PID 日志未能同时核对 {last_observation}")
+    })??;
+    let detached = k
+        .invoke(
+            ToolCallSource::Ui,
+            "dynamic.detach",
+            json!({"sessionId":attached["sessionId"]}),
+        )
+        .await;
+    ensure!(detached.ok, "{}", detached.summary);
+    println!(
+        "QA APK {}, installed, workspace-inferred attach PID {}, Java HTTP 200 confirmed by capture and filtered logcat",
+        ws.summary.package_name, attached["pid"]
+    );
+    Ok(())
+}

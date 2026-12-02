@@ -65,7 +65,13 @@ struct Workspaces {
     active: Option<String>,
     entries: BTreeMap<String, Arc<WorkspaceState>>,
 }
+#[derive(Default)]
+struct DeviceStreams {
+    display: CancellationToken,
+    terminal: CancellationToken,
+}
 pub struct MeguminKernel {
+    device_streams: RwLock<DeviceStreams>,
     pub events: Events,
     pub settings: std::sync::OnceLock<settings::SettingsStore>,
     registry: RwLock<PluginRegistry>,
@@ -79,6 +85,7 @@ impl Default for MeguminKernel {
     fn default() -> Self {
         Self {
             settings: Default::default(),
+            device_streams: Default::default(),
             events: broadcast::channel(512).0,
             registry: Default::default(),
             workspaces: Default::default(),
@@ -169,6 +176,7 @@ impl MeguminKernel {
             entry.enabled = enabled;
             if !enabled {
                 entry.plugin.on_disable();
+                if id == "plugin.dynamic-instrumentation" { self.close_device_streams(); }
             }
         }
         self.plugins()
@@ -188,7 +196,24 @@ impl MeguminKernel {
         *self.mode.read()
     }
     pub fn set_mode(&self, m: PermissionMode) {
-        *self.mode.write() = m;
+        let mut mode = self.mode.write();
+        if *mode != m && m == PermissionMode::SafeAudit {
+            std::mem::take(&mut self.device_streams.write().terminal).cancel();
+        }
+        *mode = m;
+    }
+    pub fn device_stream_lifetime(&self, terminal: bool) -> CancellationToken {
+        let streams = self.device_streams.read();
+        if terminal {
+            streams.terminal.clone()
+        } else {
+            streams.display.clone()
+        }
+    }
+    pub fn close_device_streams(&self) {
+        let old = std::mem::take(&mut *self.device_streams.write());
+        old.display.cancel();
+        old.terminal.cancel();
     }
     pub fn active(&self) -> Option<Arc<WorkspaceState>> {
         let w = self.workspaces.read();
@@ -471,7 +496,7 @@ fn redact(v: &mut Value) {
     match v {
         Value::Object(m) => {
             for (k, v) in m {
-                if ["apikey", "authorization", "password", "customscript"]
+                if ["apikey", "authorization", "password", "customscript", "upstreamproxy", "httpproxy"]
                     .contains(&k.to_ascii_lowercase().as_str())
                 {
                     *v = json!("[redacted]");

@@ -392,7 +392,7 @@ export function SettingsModal({
               <div className="about-card">
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
                   <strong style={{ fontSize: 15 }}>MEGUMIN APK Analysis Workbench</strong>
-                  <span className="ui-badge gold">v0.1.0</span>
+                  <span className="ui-badge gold">v0.1.1</span>
                 </div>
                 <p style={{ margin: '8px 0 0', color: 'var(--dim)', lineHeight: 1.65 }}>
                   面向移动安全研究与 Android 逆向工程的纯 Rust 原生全栈工作台，集成 Multi-DEX 反编译、ELF (.so) 汇编与 Rizin 伪 C 还原、HTTP/HTTPS 代理抓包、模拟器投屏与 MCP AI 协同引擎。

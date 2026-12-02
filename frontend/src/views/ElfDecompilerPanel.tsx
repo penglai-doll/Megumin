@@ -16,6 +16,7 @@ import { usePrefs } from '../settings';
 import type { WorkspaceSnapshot } from '../types/protocol';
 import { SyntaxCodeView } from '../components/SyntaxCodeView';
 import { VirtualList } from '../components/VirtualList';
+import { useContextMenu } from '../components/ContextMenu';
 
 type Func = {
   name: string;
@@ -65,6 +66,7 @@ export function ElfDecompilerPanel({
   onClass,
 }: Props) {
   const { client } = usePrefs();
+  const ctxMenu = useContextMenu();
   const [path, pick] = useState(initialPath || w.nativeLibs[0]?.path || '');
   const [listing, list] = useState<Listing | null>(null);
   const [detail, show] = useState<Detail | null>(null);
@@ -328,9 +330,53 @@ export function ElfDecompilerPanel({
                       className={`elf-fn-item ${addr === f.address ? 'selected' : ''}`}
                       onClick={() => select(f.address)}
                       onContextMenu={(e) => {
-                        e.preventDefault();
                         select(f.address);
-                        void prepare(f.address, f.name);
+                        ctxMenu.open(
+                          e,
+                          [
+                            {
+                              id: 'elf-disasm',
+                              label: '查看反汇编指令',
+                              icon: <Cpu size={13} />,
+                              onSelect: () => {
+                                select(f.address);
+                                setTab('汇编');
+                              },
+                            },
+                            {
+                              id: 'elf-pseudoc',
+                              label: '使用 Rizin 还原伪 C 代码',
+                              icon: <Binary size={13} />,
+                              onSelect: () => {
+                                select(f.address);
+                                setTab('伪 C');
+                              },
+                            },
+                            { type: 'separator', id: 'sep-elf-copy' },
+                            {
+                              id: 'elf-copy-name',
+                              label: '复制函数符号名',
+                              icon: <Copy size={13} />,
+                              onSelect: () => ctxMenu.copyText(f.name),
+                            },
+                            {
+                              id: 'elf-copy-addr',
+                              label: `复制虚拟地址 (${f.address})`,
+                              icon: <Copy size={13} />,
+                              onSelect: () => ctxMenu.copyText(f.address),
+                            },
+                            { type: 'separator', id: 'sep-elf-ai' },
+                            {
+                              id: 'elf-frida',
+                              label: '豆之助 · 生成 Frida Native 脚本',
+                              icon: <Sparkles size={13} />,
+                              accent: true,
+                              disabled: !client.isLive,
+                              onSelect: () => void prepare(f.address, f.name),
+                            },
+                          ],
+                          f.name
+                        );
                       }}
                     >
                       <b title={f.name}>{f.name}</b>

@@ -60,6 +60,7 @@ echo DONE"#
             &format!("shell:run-as {} sh -c '{script}'", s.package_name),
         )
         .await?;
+    ensure!(!out.contains("not debuggable"), "当前应用为非调试发行版，Android 拒绝 run-as。请使用可调试构建或应用导出的数据库");
     ensure!(
         out.lines().last() == Some("DONE"),
         "无法读取调试应用数据库，请确认应用可调试、数据库大小及读取权限"

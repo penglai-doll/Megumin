@@ -4,9 +4,9 @@ import {VirtualList} from './VirtualList';
 import {Search,X} from 'lucide-react';
 export type SearchHit={scope:string;className:string;file:string;line:number;snippet:string;preview:string[];previewStart:number};
 const kinds={class:'类名',method:'方法',field:'字段',code:'反编译代码',string:'常量字符串',resource:'资源 / XML',comment:'批注'};
-export function GlobalSearchModal({close,openHit}:{close:()=>void;openHit:(h:SearchHit)=>void}){
+export function GlobalSearchModal({close,openHit,initialQuery=''}:{close:()=>void;openHit:(h:SearchHit)=>void;initialQuery?:string}){
  const {client}=usePrefs(),dialog=useRef<HTMLDialogElement>(null);
- const [q,term]=useState(''),[prefix,setPrefix]=useState(''),[scopes,setScopes]=useState(Object.keys(kinds)),[regex,re]=useState(false),[sensitive,cs]=useState(false),[ignore,ex]=useState(true),[offset,page]=useState(0);
+ const [q,term]=useState(initialQuery),[prefix,setPrefix]=useState(''),[scopes,setScopes]=useState(Object.keys(kinds)),[regex,re]=useState(false),[sensitive,cs]=useState(false),[ignore,ex]=useState(true),[offset,page]=useState(0);
  const [rows,results]=useState<SearchHit[]>([]),[total,count]=useState(0),[chosen,select]=useState(0),[error,notice]=useState('');
  useEffect(()=>{const d=dialog.current!;d.showModal();return()=>d.close()},[]);
  useEffect(()=>{page(0)},[q,prefix,scopes,regex,sensitive,ignore]);

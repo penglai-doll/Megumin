@@ -37,6 +37,7 @@ pub(super) async fn display(
     Query(q): Query<DisplayQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
+    let revoked=s.kernel.device_stream_lifetime(false);
     let mode = q
         .mode
         .unwrap_or_else(|| s.kernel.preferences().runtime.screen_mode.clone());
@@ -64,6 +65,8 @@ pub(super) async fn display(
             Ok::<_,axum::Error>(())
         };
         tokio::select!{
+            biased;
+            _=revoked.cancelled()=>{},
             result=async { tokio::try_join!(produce,async {consume.await.map_err(anyhow::Error::from)}) }=>{
                 if let Err(e)=result { let _=writer.send(Message::Text(json!({"type":"error","error":e.to_string()}).to_string().into())).await; }
             },
@@ -85,7 +88,8 @@ fn terminal_input(line: &str) -> Result<String> {
         ensure!(v["type"] == "input", "未知终端消息");
         return Ok(v["data"].as_str().context("缺少终端输入")?.into());
     }
-    let line = match line {
+    let normalized = line.replace("\r\n", "\n").replace('\r', "\n");
+    let line = match normalized.as_str() {
         "size" => "wm size",
         "activity" => "dumpsys activity activities",
         "packages" => "pm list packages -3",
@@ -136,6 +140,7 @@ pub(super) async fn terminal(
     Query(q): Query<TerminalQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
+    let revoked=s.kernel.device_stream_lifetime(true);
     if !s.addr.ip().is_loopback() || s.kernel.mode() == PermissionMode::SafeAudit {
         return (StatusCode::FORBIDDEN, "交互终端需要本机交互调试权限").into_response();
     }
@@ -162,7 +167,7 @@ pub(super) async fn terminal(
             let input = async {
                 while let Some(msg) = reader.next().await {
                     ensure!(
-                        s.kernel.mode() != PermissionMode::SafeAudit,
+                        enabled(&s).is_ok() && s.kernel.mode() != PermissionMode::SafeAudit,
                         "交互终端权限已关闭"
                     );
                     match msg? {
@@ -199,7 +204,7 @@ pub(super) async fn terminal(
                 }
                 Ok::<(), anyhow::Error>(())
             };
-            let result = tokio::select! {r=input=>r,r=output=>r};
+            let result = tokio::select! { biased; _=revoked.cancelled()=>Ok(()),r=input=>r,r=output=>r };
             if let Err(e) = result {
                 let _ = writer
                     .send(Message::Text(
@@ -221,6 +226,9 @@ mod terminal_tests {
             "\x03"
         );
         assert_eq!(terminal_input("pwd").unwrap(), "pwd\n");
+        assert_eq!(terminal_input("pwd\r\n").unwrap(), "pwd\n");
+        assert_eq!(terminal_input("pwd\r").unwrap(), "pwd\n");
+        assert_eq!(terminal_input(r#"{"type":"input","data":"\r"}"#).unwrap(), "\r");
         let mut bytes = vec![0xe6, 0xb5];
         assert_eq!(output_text(&mut bytes, false), "");
         bytes.push(0x8b);

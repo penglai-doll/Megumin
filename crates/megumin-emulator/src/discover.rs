@@ -17,6 +17,26 @@ pub fn executable(name: &str) -> String {
         name.into()
     }
 }
+fn release_bundles(root: &Path) -> Vec<PathBuf> {
+    let mut candidates = fs::read_dir(root.join("dist/windows"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|v| v.path().join("verified/full/portable/sandbox"))
+        .filter_map(|p| {
+            Some((
+                p.join("sandbox-manifest.json")
+                    .metadata()
+                    .ok()?
+                    .modified()
+                    .ok()?,
+                p,
+            ))
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by(|a, b| b.cmp(a));
+    candidates.into_iter().map(|(_, p)| p).collect()
+}
 pub fn bundle(c: &ToolContext) -> Option<PathBuf> {
     let mut list = Vec::new();
     if let Some(base) = directories::BaseDirs::new()
@@ -36,8 +56,25 @@ pub fn bundle(c: &ToolContext) -> Option<PathBuf> {
     if let Ok(exe) = env::current_exe() {
         list.extend(exe.ancestors().skip(1).take(3).map(|p| p.join("sandbox")))
     }
-    list.into_iter()
-        .find(|p| p.join("sandbox-manifest.json").is_file())
+    if let Some(appdata) = env::var_os("LOCALAPPDATA") {
+        let app = PathBuf::from(appdata).join("Megumin");
+        list.extend([app.join("sandbox"), app.join("data/sandbox")]);
+    }
+    if let Some(p) = list.into_iter().find(|p| assets::manifest(p).is_ok()) {
+        return Some(p);
+    }
+    let mut roots = BTreeSet::new();
+    if let Ok(exe) = env::current_exe() {
+        roots.extend(exe.ancestors().skip(1).map(Path::to_owned));
+    }
+    if let Ok(cwd) = env::current_dir() {
+        roots.extend(cwd.ancestors().map(Path::to_owned));
+    }
+    roots
+        .into_iter()
+        .filter(|p| p.join("crates/megumin-emulator/Cargo.toml").is_file())
+        .flat_map(|root| release_bundles(&root))
+        .find(|p| assets::manifest(p).is_ok())
 }
 pub fn sdk(c: &ToolContext, full: bool) -> Option<PathBuf> {
     let mut list = vec![];
@@ -250,4 +287,38 @@ pub async fn adbcmd(c: &ToolContext, serial: Option<&str>, args: &[&str]) -> Res
         _ => 30,
     };
     output_with_timeout(cmd, seconds, operation).await
+}
+
+#[test]
+fn finds_versioned_portable_sandbox_and_ignores_unverified_tree() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let portable = root
+        .path()
+        .join("dist/windows/test-release/verified/full/portable/sandbox");
+    fs::create_dir_all(&portable)?;
+    fs::write(
+        portable.join("sandbox-manifest.json"),
+        br#"{"schemaVersion":1,"components":[],"files":[]}"#,
+    )?;
+    fs::create_dir_all(
+        root.path()
+            .join("dist/windows/staging/full/portable/sandbox"),
+    )?;
+    assert_eq!(release_bundles(root.path()), vec![portable.clone()]);
+    assert!(assets::manifest(&portable).is_ok());
+    assert!((5580..=5680).contains(&free_console(true)?) && free_console(true)? % 2 == 0);
+    fs::create_dir_all(portable.join("profiles/Megumin-Lab.avd"))?;
+    fs::create_dir_all(portable.join("sdk/image"))?;
+    fs::write(
+        portable.join("profiles/Megumin-Lab.avd/config.ini"),
+        "abi.type=x86_64\nimage.sysdir.1=image",
+    )?;
+    fs::write(
+        portable.join("sdk/image/build.prop"),
+        "ro.product.cpu.abilist=x86_64,arm64-v8a",
+    )?;
+    let (abi, abis) = image_abis(&portable);
+    assert_eq!(abi.as_deref(), Some("x86_64"));
+    assert_eq!(abis, ["x86_64", "arm64-v8a"]);
+    Ok(())
 }

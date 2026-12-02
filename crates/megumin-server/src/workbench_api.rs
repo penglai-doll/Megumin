@@ -26,6 +26,7 @@ pub(super) fn routes(mut app: Router<App>) -> Router<App> {
         ("/api/static/resources", "static.resources"),
         ("/api/static/usages", "static.usages"),
         ("/api/traffic/flows", "traffic.list_flows"),
+        ("/api/traffic/diagnose", "traffic.diagnose"),
         ("/api/traffic/status", "traffic.status"),
         ("/api/traffic/har", "traffic.export_har"),
         ("/api/sysmon/files", "sysmon.list_sandbox_files"),
@@ -78,8 +79,10 @@ pub(super) fn routes(mut app: Router<App>) -> Router<App> {
         )
         .route(
             "/api/traffic/flows/{id}",
-            get(|State(s): State<App>, Path(id): Path<String>| async move {
-                data(&s, "traffic.get_flow", json!({"id":id})).await
+            get(|State(s): State<App>, Path(id): Path<String>, Query(q): Query<HashMap<String,String>>| async move {
+                let mut args = query(&s,"traffic.get_flow",q)?;
+                args["id"]=json!(id);
+                data(&s, "traffic.get_flow", args).await
             }),
         )
         .route(

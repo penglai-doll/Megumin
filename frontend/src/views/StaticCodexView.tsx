@@ -4,9 +4,18 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
-  Search,
+  ArrowUpRight,
+  Bookmark,
+  Copy,
+  GitBranch,
   GitFork,
+  MessageSquarePlus,
+  Pencil,
+  Radio,
+  Search,
+  Sparkles,
 } from 'lucide-react';
+import { useContextMenu, type ContextMenuEntry } from '../components/ContextMenu';
 import { usePrefs } from '../settings';
 import type {
   Annotation,
@@ -49,6 +58,7 @@ interface Props {
   onAskAiPrompt: (p: string) => void;
   onProbe: (v: Record<string, unknown>) => void;
   searchRequest: number;
+  searchSeed?: string;
 }
 export function StaticCodexView({
   workspace: ws,
@@ -62,8 +72,10 @@ export function StaticCodexView({
   onAskAiPrompt,
   onProbe,
   searchRequest,
+  searchSeed = '',
 }: Props) {
   const { settings, client, t } = usePrefs();
+  const ctxMenu = useContextMenu();
   const dock = useRef<DockHandle|null>(null);
   const focusedTarget=useRef('');
   const [search, setSearch] = useState(false),
@@ -76,12 +88,6 @@ export function StaticCodexView({
     [history, setHistory] = useState<Place[]>([{ cls: selectedClassName }]),
     [cursor, at] = useState(0);
   const [elf, setElf] = useState(''),
-    [menu, setMenu] = useState<{
-      x: number;
-      y: number;
-      line?: number;
-      symbol?: string;
-    } | null>(null),
     [editing, edit] = useState(''),
     [input, setInput] = useState(''),
     [xrefMode, setXrefMode] = useState<XrefsMode>('usage'),
@@ -89,7 +95,6 @@ export function StaticCodexView({
     [xrefLoading, setXrefLoading] = useState(false),
     [usages, setUsages] = useState<Record<string, UsageRow[]> | null>(null),
     [tree, setTree] = useState<HierarchyNode | null>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
   const definedClasses = useMemo(
     () => new Set(ws.classes.map((c) => c.className)),
     [ws.classes]
@@ -102,21 +107,8 @@ export function StaticCodexView({
     setUsages(null);
     setTree(null);
     setXrefTarget('');
-    setMenu(null);
     edit('');
   }, [ws.id]);
-
-  // Dismiss source context menu on window blur or wheel/scroll outside
-  useEffect(() => {
-    if (!menu) return;
-    const closeMenu = () => setMenu(null);
-    window.addEventListener('blur', closeMenu);
-    window.addEventListener('resize', closeMenu);
-    return () => {
-      window.removeEventListener('blur', closeMenu);
-      window.removeEventListener('resize', closeMenu);
-    };
-  }, [menu]);
   useEffect(() => {
     if (searchRequest) setSearch(true);
   }, [searchRequest]);
@@ -145,7 +137,7 @@ export function StaticCodexView({
       return;
     }
     const p = { cls, line, symbol };
-    setMenu(null);
+    ctxMenu.close();
     dock.current?.open('java',cls,true);
     onChangeSubTab('code');
     location(p);
@@ -165,7 +157,7 @@ export function StaticCodexView({
     }
   }
   function openFile(path:string) {
-    setMenu(null);
+    ctxMenu.close();
     if(path==='AndroidManifest.xml'){dock.current?.open('manifest',undefined,true);onChangeSubTab('manifest')}
     else if(path.endsWith('.so')){setElf(path);dock.current?.open('elf',path,true);onChangeSubTab('elf')}
     else {dock.current?.open('resource',path,true)}
@@ -186,8 +178,8 @@ export function StaticCodexView({
     }
     return valid[0];
   }
-  const activeLine = menu?.line ?? loc.line;
-  const activeSym = menu?.symbol ?? loc.symbol;
+  const activeLine = loc.line;
+  const activeSym = loc.symbol;
   const method = resolveMethod(activeLine, true);
   const methodId =
     method && d
@@ -203,7 +195,6 @@ export function StaticCodexView({
         ? d.className + '.' + resolvedMethod.name + resolvedMethod.signature
         : undefined;
     const targetSymbol = useSym || resolvedMethodId || selectedClassName;
-    setMenu(null);
     try {
       if (kind === 'usage') {
         dock.current?.open('xrefs', undefined, true);
@@ -332,10 +323,7 @@ export function StaticCodexView({
       e.preventDefault();
       back(e.key === 'ArrowLeft' ? -1 : 1);
     } else if (e.key === 'Escape') {
-      if (menu) {
-        e.preventDefault();
-        setMenu(null);
-      } else if (editing) {
+      if (editing) {
         e.preventDefault();
         edit('');
       }
@@ -403,12 +391,110 @@ export function StaticCodexView({
           lang === 'java'
             ? (line, s, e) => {
                 location({ cls: d.className, line, symbol: s?.target });
-                setMenu({
-                  x: Math.min(e.clientX, window.innerWidth - 260),
-                  y: Math.max(8, Math.min(e.clientY, window.innerHeight - 380)),
-                  line,
-                  symbol: s?.target,
-                });
+                const sel = window.getSelection()?.toString().trim() || '';
+                const lineMethod = resolveMethod(line, true);
+                const symLabel = s?.target || (lineMethod ? `${d.className}.${lineMethod.name}()` : d.className);
+                const entries: ContextMenuEntry[] = [
+                  ...(sel
+                    ? [
+                        {
+                          id: 'copy-code-sel',
+                          label: '复制选中代码',
+                          icon: <Copy size={13} />,
+                          shortcut: 'Ctrl+C',
+                          onSelect: () => ctxMenu.copyText(sel),
+                        },
+                        {
+                          id: 'search-code-sel',
+                          label: `搜索 “${sel.length > 20 ? sel.slice(0, 20) + '…' : sel}”`,
+                          icon: <Search size={13} />,
+                          onSelect: () => setSearch(true),
+                        },
+                        { type: 'separator' as const, id: 'sep-code-sel' },
+                      ]
+                    : []),
+                  {
+                    id: 'goto-def',
+                    label: '跳转到符号定义',
+                    icon: <ArrowUpRight size={13} />,
+                    disabled: !s && !d?.symbolSpans?.some((v) => v.target === symbol),
+                    onSelect: () => {
+                      const targetSpan = s || d?.symbolSpans?.find((v) => v.target === symbol);
+                      if (targetSpan) focusSymbol(targetSpan);
+                    },
+                  },
+                  {
+                    id: 'copy-sym',
+                    label: '复制符号名',
+                    icon: <Copy size={13} />,
+                    onSelect: () => ctxMenu.copyText(symLabel),
+                  },
+                  { type: 'separator', id: 'sep-code-nav' },
+                  {
+                    id: 'usage',
+                    label: '查找交叉引用 (Xrefs)',
+                    icon: <Search size={13} />,
+                    shortcut: 'X',
+                    onSelect: () => void action('usage', { line, symbol: s?.target }),
+                  },
+                  {
+                    id: 'callers',
+                    label: '查看调用者 (Callers)',
+                    icon: <GitFork size={13} />,
+                    onSelect: () => void action('callers', { line, symbol: s?.target }),
+                  },
+                  {
+                    id: 'callees',
+                    label: '查看被调用者 (Callees)',
+                    icon: <GitFork size={13} />,
+                    onSelect: () => void action('callees', { line, symbol: s?.target }),
+                  },
+                  {
+                    id: 'cfg',
+                    label: '查看控制流图 (CFG)',
+                    icon: <GitBranch size={13} />,
+                    onSelect: () => void action('cfg', { line, symbol: s?.target }),
+                  },
+                  { type: 'separator', id: 'sep-code-ann' },
+                  {
+                    id: 'rename',
+                    label: '重命名符号',
+                    icon: <Pencil size={13} />,
+                    shortcut: 'N',
+                    onSelect: () => void action('rename', { line, symbol: s?.target }),
+                  },
+                  {
+                    id: 'comment',
+                    label: '添加行批注',
+                    icon: <MessageSquarePlus size={13} />,
+                    shortcut: ';',
+                    onSelect: () => void action('comment', { line, symbol: s?.target }),
+                  },
+                  {
+                    id: 'bookmark',
+                    label: '切换行书签',
+                    icon: <Bookmark size={13} />,
+                    shortcut: 'Ctrl+B',
+                    onSelect: () => void action('bookmark', { line, symbol: s?.target }),
+                  },
+                  { type: 'separator', id: 'sep-code-ai' },
+                  {
+                    id: 'explain',
+                    label: `${t('assistant')} · 解释当前方法`,
+                    icon: <Sparkles size={13} />,
+                    accent: true,
+                    onSelect: () => void action('explain', { line, symbol: s?.target }),
+                  },
+                  {
+                    id: 'probe',
+                    label:
+                      '生成 Frida 观测脚本' +
+                      (lineMethod?.name ? ` · ${lineMethod.name}()` : ''),
+                    icon: <Radio size={13} />,
+                    onSelect: () => void action('probe', { line, symbol: s?.target }),
+                  },
+                ];
+                ctxMenu.open(e, entries, `${d.className.split('.').pop() || d.className} · L${line}`);
               }
             : undefined
         }
@@ -424,6 +510,7 @@ export function StaticCodexView({
           file={openFile}
           signature={() => openFile('@signature')}
           notify={notice}
+          onAskAi={onAskAiPrompt}
         />
         <section className="code-workspace">
           <DockWorkbench
@@ -623,58 +710,12 @@ export function StaticCodexView({
           )}
         </section>
       </SplitPane>
-      {menu && (
-        <>
-          <button
-            className="menu-backdrop"
-            aria-label="关闭菜单"
-            onClick={() => setMenu(null)}
-          />
-          <div
-            className="source-menu"
-            ref={menuRef}
-            role="menu"
-            style={{ left: menu.x, top: menu.y }}
-          >
-            <button
-              onClick={() => {
-                const s = d?.symbolSpans?.find((v) => v.target === symbol);
-                if (s) focusSymbol(s);
-                setMenu(null);
-              }}
-            >
-              跳转到定义
-            </button>
-            {Object.entries({
-              usage: ['查找引用', 'X'],
-              callers: ['调用者 (Callers)', ''],
-              callees: ['被调用者 (Callees)', ''],
-              cfg: ['查看控制流图 (CFG)', ''],
-              rename: ['重命名符号', 'N'],
-              comment: ['添加行批注', ';'],
-              bookmark: ['切换书签', 'Ctrl+B'],
-              explain: [t('assistant') + ' · 解释当前方法', 'AI'],
-              probe: [
-                '生成 Frida 动态追踪探针' +
-                  (method?.name ? ` · ${method.name}()` : ''),
-                'Frida',
-              ],
-            }).map(([k, [label, hint]]) => (
-              <button
-                key={k}
-                onClick={() =>
-                  void action(k, { line: menu.line, symbol: menu.symbol })
-                }
-              >
-                <span>{label}</span>
-                {hint && <small>{hint}</small>}
-              </button>
-            ))}
-          </div>
-        </>
-      )}
       {search && (
-        <GlobalSearchModal close={() => setSearch(false)} openHit={hit} />
+        <GlobalSearchModal
+          initialQuery={searchSeed}
+          close={() => setSearch(false)}
+          openHit={hit}
+        />
       )}
     </div>
   );

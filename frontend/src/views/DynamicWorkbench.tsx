@@ -10,6 +10,7 @@ import {
   type ReactNode,
 } from 'react';
 import {
+  AlertTriangle,
   ArrowUpRight,
   Check,
   CheckCircle2,
@@ -28,10 +29,12 @@ import {
   Sparkles,
   Square,
   SquareTerminal,
+  Stethoscope,
   Wrench,
   X,
   Zap,
 } from 'lucide-react';
+import { useContextMenu } from '../components/ContextMenu';
 import { DockWorkbench } from '../dock/DockWorkbench';
 import { type PanelKind, type DockHandle } from '../dock/panelRegistry';
 import { EmulatorScreenPanel } from '../dynamic/EmulatorScreenPanel';
@@ -83,6 +86,22 @@ type Flow = {
   mime: string;
   protocol: string;
   waitMs?: number;
+  note?: string;
+};
+
+type TrafficDiagnosis = {
+  proxyActive?: boolean;
+  proxyPort?: number | null;
+  adbReverseActive?: boolean | null;
+  deviceHttpProxy?: string | null;
+  caHash?: string | null;
+  caSystemTrusted?: boolean | null;
+  caUserTrusted?: boolean | null;
+  emulatorHttpProxyActive?: boolean;
+  emulatorHttpProxyHint?: string | null;
+  nativeLibraries?: string[];
+  issues?: string[];
+  recommendations?: string[];
 };
 
 type Link = {
@@ -139,14 +158,20 @@ function statusBadgeClass(status: number): string {
 export function DynamicWorkbench(p: Props) {
   const dock = useRef<DockHandle | null>(null);
   const { client, settings, load } = usePrefs();
+  const ctxMenu = useContextMenu();
   const [pkg, choose] = useState(p.pkg);
   const [couple, synergy] = useState(false);
   const [configure, auto] = useState(true);
   const [coSession, setCo] = useState('');
   const [hosts, setHosts] = useState('');
+  const [upstreamProxy, setUpstreamProxy] = useState('');
   const [showHostConfig, setShowHostConfig] = useState(false);
   const [showHostTree, setShowHostTree] = useState(true);
+  const [showAllWorkspaces, setShowAllWorkspaces] = useState(false);
+  const [showDoctor, setShowDoctor] = useState(false);
+  const [diagnosis, setDiagnosis] = useState<TrafficDiagnosis | null>(null);
   const [port, setPort] = useState<number | null>(null);
+  const [tunnelPort, setTunnelPort] = useState<number | null>(null);
   const [flows, traffic] = useState<Flow[]>([]);
   const [links, correlate] = useState<Link[]>([]);
   const [selected, select] = useState('');
@@ -232,14 +257,39 @@ export function DynamicWorkbench(p: Props) {
   const snapshot = useCallback(async () => {
     if (!client.isLive) return;
     const [status, f, l] = await Promise.all([
-      invoke<{ active: boolean; port: number }>('traffic.status'),
-      invoke<Flow[]>('traffic.list_flows'),
+      invoke<{ active: boolean; port: number; tunnelPort?: number | null }>('traffic.status'),
+      invoke<Flow[]>(
+        'traffic.list_flows',
+        showAllWorkspaces ? { allWorkspaces: true } : {}
+      ),
       invoke<Link[]>('synergy.correlate_flow'),
     ]);
     setPort(status.active ? status.port : null);
+    setTunnelPort(status.active ? (status.tunnelPort ?? null) : null);
     traffic(f || []);
     correlate(l || []);
-  }, [client, invoke]);
+  }, [client, invoke, showAllWorkspaces]);
+
+  const runDiagnosis = useCallback(async () => {
+    if (!client.isLive) return;
+    try {
+      const deviceId =
+        p.selectedDevice && !p.selectedDevice.startsWith('sim-')
+          ? p.selectedDevice
+          : undefined;
+      const diag = await invoke<TrafficDiagnosis>(
+        'traffic.diagnose',
+        deviceId ? { deviceId } : {}
+      );
+      setDiagnosis(diag);
+    } catch {
+      // Backend older than traffic.diagnose or device busy
+    }
+  }, [client.isLive, invoke, p.selectedDevice]);
+
+  useEffect(() => {
+    void runDiagnosis();
+  }, [runDiagnosis, port, p.workspaceId]);
 
   useEffect(() => {
     void snapshot().catch((e) =>
@@ -319,7 +369,10 @@ export function DynamicWorkbench(p: Props) {
 
   async function selectFlow(id: string) {
     select(id);
-    const d = await invoke<FlowDetail>('traffic.get_flow', { id });
+    const d = await invoke<FlowDetail>(
+      'traffic.get_flow',
+      showAllWorkspaces ? { id, allWorkspaces: true } : { id }
+    );
     setDetail(d);
     const link = links.find((l) => l.flowId === id);
     if (link) {
@@ -358,24 +411,102 @@ export function DynamicWorkbench(p: Props) {
       p.setSession(r.session);
       setCo(r.session.sessionId);
       await snapshot();
+      await runDiagnosis();
     } else {
-      p.setSession(await client.attachDynamic(p.selectedDevice, pkg));
+      const info = await invoke<DynamicSessionInfo>('dynamic.attach', {
+        deviceId: p.selectedDevice,
+        packageName: pkg || undefined,
+        autoSpawn: true,
+      });
+      p.setSession(info);
     }
   }
 
   async function setProxy() {
     if (port) {
-      await invoke('traffic.stop_proxy');
+      const res = await invoke<{ restoreWarning?: string; warning?: string }>(
+        'traffic.stop_proxy'
+      );
+      if (res?.restoreWarning || res?.warning) {
+        setStatusBanner(res.restoreWarning || res.warning || '');
+      }
     } else {
-      await invoke('traffic.start_proxy', {
+      const realDevice =
+        p.selectedDevice && !p.selectedDevice.startsWith('sim-')
+          ? p.selectedDevice
+          : undefined;
+      const res = await invoke<{
+        port: number;
+        tunnelPort?: number | null;
+        adbProxyConfigured?: boolean;
+        warning?: string;
+      }>('traffic.start_proxy', {
         port: settings.runtime.proxyPort,
-        deviceId: p.selectedDevice,
+        deviceId: realDevice,
         testHosts: hosts.split(/[,\s]+/).filter(Boolean),
-        autoConfigureAdbProxy: configure,
+        autoConfigureAdbProxy: configure && Boolean(realDevice),
+        upstreamProxy: upstreamProxy.trim() || undefined,
         sessionId: p.session?.sessionId || '',
       });
+      if (res?.warning) {
+        setStatusBanner(res.warning);
+      } else if (res?.adbProxyConfigured) {
+        setStatusBanner(
+          `代理已启动 (127.0.0.1:${res.port}) 并已自动配置设备代理；如目标应用已在运行，建议重启应用以使新代理生效。`
+        );
+      }
     }
     await snapshot();
+    await runDiagnosis();
+  }
+
+  async function quickStartSandbox(withProxy = true) {
+    const realDevice =
+      p.selectedDevice && !p.selectedDevice.startsWith('sim-')
+        ? p.selectedDevice
+        : undefined;
+    const res = await client.requestJson<{
+      deviceId: string;
+      installed?: boolean;
+      launched?: boolean;
+      launchError?: string;
+      proxyPort?: number;
+      warning?: string;
+    }>('/api/dynamic/quick-launch', {
+      method: 'POST',
+      body: JSON.stringify({
+        deviceId: realDevice,
+        workspaceId: p.workspaceId || undefined,
+        startProxy: withProxy,
+      }),
+    });
+    p.refresh();
+    if (res.deviceId) p.selectDevice(res.deviceId);
+    await snapshot();
+    await runDiagnosis();
+    dock.current?.open('traffic', undefined, true);
+    setStatusBanner(
+      res.launchError ||
+        res.warning ||
+        `沙箱 ${res.deviceId} 已就绪${res.installed ? '并启动当前 APK' : ''}${
+          res.proxyPort ? ` · 代理端口 :${res.proxyPort}` : ''
+        }`
+    );
+  }
+
+  async function runSetupSandbox() {
+    if (!p.selectedDevice || p.selectedDevice.startsWith('sim-')) {
+      throw Error('请先连接本地模拟器或设备');
+    }
+    const res = await invoke<{
+      deviceId: string;
+      steps?: { id: string; label: string; ok: boolean; skipped?: boolean; detail: string }[];
+    }>('emulator.setup_sandbox', { deviceId: p.selectedDevice });
+    setSetupResult({
+      deviceId: res.deviceId || p.selectedDevice,
+      steps: res.steps || [],
+    });
+    await runDiagnosis();
   }
 
   const quickAttach = () => void run(control);
@@ -489,12 +620,24 @@ export function DynamicWorkbench(p: Props) {
             pkg={pkg}
             choose={p.selectDevice}
             refresh={p.refresh}
+            onQuickStart={(withProxy) =>
+              void run(() => quickStartSandbox(withProxy))
+            }
           />
         );
       case 'hub':
         return (
           <DynamicFeatureHub
             simple={settings.appearance.experience === 'simple'}
+            device={p.selectedDevice}
+            pkg={pkg}
+            proxyPort={port}
+            busy={busy}
+            onQuickStart={(withProxy) =>
+              void run(() => quickStartSandbox(withProxy))
+            }
+            onStartProxy={() => void run(setProxy)}
+            onSetupEnv={() => void run(runSetupSandbox)}
             open={(k) =>
               dock.current?.open(
                 k,
@@ -628,7 +771,10 @@ export function DynamicWorkbench(p: Props) {
               </button>
 
               {port ? (
-                <span className="ui-badge ok">● 127.0.0.1:{port}</span>
+                <span className="ui-badge ok">
+                  ● 127.0.0.1:{port}
+                  {tunnelPort ? ` · 隧道:${tunnelPort}` : ''}
+                </span>
               ) : (
                 <span className="ui-badge">代理未启动 (:{settings.runtime.proxyPort})</span>
               )}
@@ -636,11 +782,40 @@ export function DynamicWorkbench(p: Props) {
               <button
                 type="button"
                 className="ui-btn sm"
+                aria-pressed={showDoctor}
+                onClick={() => {
+                  setShowDoctor((v) => !v);
+                  void runDiagnosis();
+                }}
+                title="实时诊断抓包链路：代理监听、ADB 端口转发、设备代理与 CA 证书状态"
+              >
+                <Stethoscope size={12} />
+                抓包诊断
+                {diagnosis?.issues?.length ? (
+                  <span className="ui-badge warn" style={{ marginLeft: 3 }}>
+                    {diagnosis.issues.length}
+                  </span>
+                ) : null}
+              </button>
+
+              <button
+                type="button"
+                className="ui-btn sm"
+                aria-pressed={showAllWorkspaces}
+                onClick={() => setShowAllWorkspaces((v) => !v)}
+                title="包含打开当前 APK 之前或跨标签页采集的全部代理请求"
+              >
+                全部流量
+              </button>
+
+              <button
+                type="button"
+                className="ui-btn sm"
                 aria-pressed={showHostConfig}
                 onClick={() => setShowHostConfig((v) => !v)}
-                title="设置域名过滤白名单（留空默认捕获全部流量）"
+                title="设置域名过滤白名单与上游宿主机代理"
               >
-                <Filter size={12} /> 代理作用域
+                <Filter size={12} /> 代理配置
               </button>
 
               <div style={{ marginLeft: 'auto', display: 'flex', gap: 5, flexWrap: 'wrap' }}>
@@ -692,7 +867,10 @@ export function DynamicWorkbench(p: Props) {
                       exportArtifact(
                         'megumin.har',
                         JSON.stringify(
-                          await invoke('traffic.export_har'),
+                          await invoke(
+                            'traffic.export_har',
+                            showAllWorkspaces ? { allWorkspaces: true } : {}
+                          ),
                           null,
                           2
                         )
@@ -720,18 +898,171 @@ export function DynamicWorkbench(p: Props) {
             )}
 
             {showHostConfig && (
-              <div className="d-bar-sub">
-                <span style={{ color: 'var(--dim)', fontSize: 11.5 }}>域名过滤范围：</span>
+              <div className="d-bar-sub" style={{ flexWrap: 'wrap', gap: 8 }}>
+                <span style={{ color: 'var(--dim)', fontSize: 11.5 }}>域名过滤：</span>
                 <input
                   className="ui-input"
                   aria-label="域名过滤范围"
-                  style={{ flex: 1, height: 25 }}
-                  placeholder="留空默认捕获全部 HTTP/HTTPS 流量，或填入逗号分隔域名（如 api.example.com）"
+                  style={{ flex: 1, minWidth: 180, height: 25 }}
+                  placeholder="留空默认捕获全部流量，或填逗号分隔域名（如 api.example.com）"
                   value={hosts}
                   disabled={Boolean(port)}
                   onChange={(e) => setHosts(e.target.value)}
                 />
+                <span style={{ color: 'var(--dim)', fontSize: 11.5 }}>上游代理：</span>
+                <input
+                  className="ui-input"
+                  aria-label="上游宿主机代理"
+                  style={{ width: 210, height: 25 }}
+                  placeholder="默认自动读取宿主机 HTTP_PROXY"
+                  value={upstreamProxy}
+                  disabled={Boolean(port)}
+                  onChange={(e) => setUpstreamProxy(e.target.value)}
+                />
               </div>
+            )}
+
+            {/* Live Traffic Diagnostics Strip & Panel */}
+            {diagnosis && (
+              <>
+                <div className="doctor-strip">
+                  <span className={`doctor-pill ${diagnosis.proxyActive ? 'ok' : 'warn'}`}>
+                    {diagnosis.proxyActive
+                      ? `代理 :${diagnosis.proxyPort}`
+                      : '代理未开启'}
+                  </span>
+                  {diagnosis.adbReverseActive !== null && diagnosis.adbReverseActive !== undefined && (
+                    <span className={`doctor-pill ${diagnosis.adbReverseActive ? 'ok' : 'warn'}`}>
+                      {diagnosis.adbReverseActive ? 'ADB 反向转发 ✓' : 'ADB 反向转发未建立'}
+                    </span>
+                  )}
+                  {diagnosis.deviceHttpProxy !== null && diagnosis.deviceHttpProxy !== undefined && (
+                    <span
+                      className={`doctor-pill ${
+                        diagnosis.deviceHttpProxy && diagnosis.deviceHttpProxy !== ':0' && diagnosis.deviceHttpProxy !== 'null'
+                          ? 'ok'
+                          : 'warn'
+                      }`}
+                    >
+                      设备代理: {diagnosis.deviceHttpProxy || '未设置'}
+                    </span>
+                  )}
+                  {(diagnosis.caSystemTrusted !== null && diagnosis.caSystemTrusted !== undefined) ||
+                  (diagnosis.caUserTrusted !== null && diagnosis.caUserTrusted !== undefined) ? (
+                    <span
+                      className={`doctor-pill ${
+                        diagnosis.caSystemTrusted === true
+                          ? 'ok'
+                          : diagnosis.caUserTrusted === true
+                            ? 'warn'
+                            : diagnosis.caSystemTrusted === false && diagnosis.caUserTrusted === false
+                              ? 'danger'
+                              : ''
+                      }`}
+                    >
+                      {diagnosis.caSystemTrusted === true
+                        ? '系统 CA 已信任 ✓'
+                        : diagnosis.caUserTrusted === true
+                          ? '仅用户 CA（Android 7+ 发行版默认不信任）'
+                          : diagnosis.caSystemTrusted === false && diagnosis.caUserTrusted === false
+                            ? '未安装抓包 CA'
+                            : 'CA 状态未知（需权限或核验）'}
+                    </span>
+                  ) : null}
+                  {(tunnelPort || diagnosis.emulatorHttpProxyActive) && (
+                    <span
+                      className="doctor-pill ok"
+                      title="QEMU -http-proxy 隧道仅用于记录 TCP/CONNECT 目标连接与结果，不做 HTTPS 明文解密"
+                    >
+                      模拟器 TCP 隧道{tunnelPort ? ` :${tunnelPort}` : '已启用'}
+                    </span>
+                  )}
+                  {diagnosis.issues && diagnosis.issues.length > 0 && (
+                    <button
+                      type="button"
+                      className="ui-btn sm ghost"
+                      style={{ marginLeft: 'auto', color: 'var(--warn)' }}
+                      onClick={() => setShowDoctor((v) => !v)}
+                    >
+                      <AlertTriangle size={12} />
+                      {showDoctor ? '收起诊断建议' : `查看 ${diagnosis.issues.length} 条排查建议`}
+                    </button>
+                  )}
+                </div>
+                {showDoctor && (
+                  <div className="doctor-panel">
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                      <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                        <Stethoscope size={13} style={{ color: 'var(--accent)' }} />
+                        实时抓包诊断助手
+                      </strong>
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        {!port && (
+                          <button
+                            type="button"
+                            className="ui-btn sm success"
+                            disabled={busy}
+                            onClick={() => void run(setProxy)}
+                          >
+                            <Play size={11} /> 开启抓包
+                          </button>
+                        )}
+                        {p.selectedDevice && !p.selectedDevice.startsWith('sim-') && pkg && (
+                          <button
+                            type="button"
+                            className="ui-btn sm"
+                            disabled={busy}
+                            onClick={() =>
+                              void run(async () => {
+                                await invoke('emulator.app_action', {
+                                  deviceId: p.selectedDevice,
+                                  action: 'restart',
+                                  packageName: pkg,
+                                });
+                                setStatusBanner(`已重启 ${pkg} 以重新读取设备代理配置`);
+                              })
+                            }
+                          >
+                            <RefreshCw size={11} /> 重启目标应用
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="ui-btn sm"
+                          onClick={() => void runDiagnosis()}
+                        >
+                          <RefreshCw size={11} /> 重新检测
+                        </button>
+                      </div>
+                    </div>
+                    {diagnosis.issues && diagnosis.issues.length > 0 ? (
+                      <ul className="doctor-issue-list">
+                        {diagnosis.issues.map((issue, idx) => (
+                          <li key={'iss-' + idx} style={{ color: 'var(--warn)' }}>
+                            {issue}
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <div style={{ fontSize: 11.5, color: 'var(--ok)' }}>
+                        ✓ 当前代理链路配置正常，可直接在左侧设备操作应用触发流量。
+                      </div>
+                    )}
+                    {diagnosis.recommendations && diagnosis.recommendations.length > 0 && (
+                      <ul className="doctor-issue-list">
+                        {diagnosis.recommendations.map((rec, idx) => (
+                          <li key={'rec-' + idx}>{rec}</li>
+                        ))}
+                      </ul>
+                    )}
+                    {diagnosis.emulatorHttpProxyHint && (
+                      <div style={{ fontSize: 11, color: 'var(--dim)', fontFamily: 'var(--font-mono)' }}>
+                        模拟器 TCP 隧道提示：{diagnosis.emulatorHttpProxyHint}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
             )}
 
             {/* Compact Filter Strip */}
@@ -859,7 +1190,13 @@ export function DynamicWorkbench(p: Props) {
                   rows={filteredFlows}
                   label="抓包记录"
                   render={(f) => {
-                    const hasLink = links.some((l) => l.flowId === f.id);
+                    const rowLink = links.find((l) => l.flowId === f.id);
+                    const hasLink = Boolean(rowLink);
+                    const isErrorFlow =
+                      f.protocol === 'https-tls-error' ||
+                      f.protocol === 'https-upstream-error' ||
+                      f.status === 0 ||
+                      f.status >= 500;
                     return (
                       <button
                         type="button"
@@ -867,14 +1204,114 @@ export function DynamicWorkbench(p: Props) {
                           'flow-row raw-btn ' + (f.id === selected ? 'selected' : '')
                         }
                         onClick={() => void run(() => selectFlow(f.id))}
+                        onContextMenu={(e) => {
+                          ctxMenu.open(
+                            e,
+                            [
+                              {
+                                id: 'flow-inspect',
+                                label: '查看报文详情',
+                                icon: <Search size={13} />,
+                                onSelect: () => void run(() => selectFlow(f.id)),
+                              },
+                              {
+                                id: 'flow-copy-url',
+                                label: '复制完整 URL',
+                                icon: <Copy size={13} />,
+                                onSelect: () => ctxMenu.copyText(f.url),
+                              },
+                              {
+                                id: 'flow-copy-curl',
+                                label: '复制为 cURL 命令',
+                                icon: <Copy size={13} />,
+                                onSelect: () =>
+                                  void run(async () => {
+                                    const r = await invoke<{ command: string }>(
+                                      'traffic.export_curl',
+                                      showAllWorkspaces
+                                        ? { id: f.id, allWorkspaces: true }
+                                        : { id: f.id }
+                                    );
+                                    await ctxMenu.copyText(r.command);
+                                    setStatusBanner('已复制 cURL 命令到剪贴板');
+                                  }),
+                              },
+                              {
+                                id: 'flow-replay',
+                                label: '重放此请求 (GET/HEAD)',
+                                icon: <RotateCw size={13} />,
+                                disabled: !['GET', 'HEAD'].includes(f.method.toUpperCase()),
+                                onSelect: () =>
+                                  void run(() =>
+                                    invoke('traffic.replay_flow', { id: f.id })
+                                  ),
+                              },
+                              { type: 'separator', id: 'sep-flow-filter' },
+                              {
+                                id: 'flow-filter-host',
+                                label:
+                                  selectedHost.host === f.host
+                                    ? '清除当前域名过滤'
+                                    : `仅看域名 ${f.host}`,
+                                icon: <Filter size={13} />,
+                                onSelect: () =>
+                                  selectHost(
+                                    selectedHost.host === f.host
+                                      ? { host: '' }
+                                      : { host: f.host }
+                                  ),
+                              },
+                              ...(rowLink?.className
+                                ? [
+                                    {
+                                      id: 'flow-jump-src',
+                                      label: '定位关联 Java 源码',
+                                      icon: <ArrowUpRight size={13} />,
+                                      onSelect: () =>
+                                        p.jump(rowLink.className!, rowLink.line),
+                                    },
+                                  ]
+                                : []),
+                              { type: 'separator', id: 'sep-flow-ai' },
+                              {
+                                id: 'flow-ai',
+                                label: '让豆之助 AI 分析此接口',
+                                icon: <Sparkles size={13} />,
+                                accent: true,
+                                onSelect: () =>
+                                  void run(async () => {
+                                    const evidence = settings.agent.includeContext
+                                      ? await invoke('ai.explain_traffic_flow', {
+                                          id: f.id,
+                                        })
+                                      : { id: f.id, url: f.url, method: f.method };
+                                    p.ask(
+                                      '请结合请求报文、已观察到的调用位置与引用，分析本次网络请求的业务含义、潜在安全风险与改进建议：' +
+                                        JSON.stringify(evidence).slice(0, 18000)
+                                    );
+                                  }),
+                              },
+                            ],
+                            `${f.method} · ${f.host}`
+                          );
+                        }}
                       >
                         <span className={`ui-badge ${methodBadgeClass(f.method)}`}>
                           {f.method}
                         </span>
-                        <span className={`ui-badge ${statusBadgeClass(f.status)}`}>
-                          {f.status || '—'}
+                        <span
+                          className={`ui-badge ${
+                            isErrorFlow ? 'danger' : statusBadgeClass(f.status)
+                          }`}
+                          title={f.note || f.protocol}
+                        >
+                          {f.protocol === 'https-tls-error'
+                            ? 'TLS×'
+                            : f.protocol === 'https-upstream-error'
+                              ? '502'
+                              : f.status || '—'}
                         </span>
-                        <span className="flow-url" title={f.url}>
+                        <span className="flow-url" title={f.note ? `${f.url}\n${f.note}` : f.url}>
                           {hasLink && (
                             <Link2
                               size={11}
@@ -886,6 +1323,11 @@ export function DynamicWorkbench(p: Props) {
                             />
                           )}
                           {f.url}
+                          {f.note && (
+                            <span style={{ color: 'var(--warn)', marginLeft: 8, fontSize: 10.5 }}>
+                              · {f.note}
+                            </span>
+                          )}
                         </span>
                         <span className="flow-ms">
                           {f.waitMs != null ? `${f.waitMs.toFixed(0)} ms` : '—'}
@@ -919,7 +1361,9 @@ export function DynamicWorkbench(p: Props) {
                       void run(async () => {
                         const r = await invoke<{ command: string }>(
                           'traffic.export_curl',
-                          { id: selected }
+                          showAllWorkspaces
+                            ? { id: selected, allWorkspaces: true }
+                            : { id: selected }
                         );
                         await navigator.clipboard.writeText(r.command);
                         setCopiedCurl(true);
@@ -1113,18 +1557,7 @@ export function DynamicWorkbench(p: Props) {
             className="ui-btn sm primary"
             disabled={busy || !p.selectedDevice || p.selectedDevice.startsWith('sim-')}
             title="一键检查并准备测试设备分析环境（CA 证书导入、调试组件与状态核检）"
-            onClick={() =>
-              void run(async () => {
-                const res = await invoke<{
-                  deviceId: string;
-                  steps?: { id: string; label: string; ok: boolean; skipped?: boolean; detail: string }[];
-                }>('emulator.setup_sandbox', { deviceId: p.selectedDevice });
-                setSetupResult({
-                  deviceId: res.deviceId || p.selectedDevice,
-                  steps: res.steps || [],
-                });
-              })
-            }
+            onClick={() => void run(runSetupSandbox)}
           >
             <Wrench size={12} /> 一键准备环境
           </button>
@@ -1161,9 +1594,11 @@ export function DynamicWorkbench(p: Props) {
                             {s.ok ? '就绪' : s.skipped ? '跳过' : '需手动'}
                           </span>
                         </div>
-                        <small style={{ color: 'var(--dim)', display: 'block', marginTop: 2, lineHeight: 1.4 }}>
-                          {s.detail}
-                        </small>
+                        {s.detail && (
+                          <small style={{ color: 'var(--dim)', display: 'block', marginTop: 2, lineHeight: 1.4 }}>
+                            {s.detail}
+                          </small>
+                        )}
                       </div>
                     </div>
                   ))}

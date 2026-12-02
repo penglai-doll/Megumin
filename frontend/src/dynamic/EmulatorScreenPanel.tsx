@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import { usePrefs, type ScreenStreamMode } from '../settings';
 import { useObservation, download } from './controls';
+import { useContextMenu } from '../components/ContextMenu';
 import type { DynamicDevice } from '../types/protocol';
 
 interface Props {
@@ -37,6 +38,7 @@ interface Props {
   pkg?: string;
   choose: (v: string) => void;
   refresh: () => void;
+  onQuickStart?: (withProxy: boolean) => void;
 }
 
 /** Extract avc1.PPCCLL codec string from H.264 Annex-B SPS NAL unit if present. */
@@ -77,9 +79,11 @@ export function EmulatorScreenPanel({
   pkg,
   choose,
   refresh,
+  onQuickStart,
 }: Props) {
   const { client, settings } = usePrefs();
   const invoke = useObservation();
+  const ctxMenu = useContextMenu();
   const preferredMode: ScreenStreamMode =
     settings.runtime.screenMode === 'mjpeg' || settings.runtime.screenMode === 'png'
       ? settings.runtime.screenMode
@@ -110,14 +114,22 @@ export function EmulatorScreenPanel({
     setStreamMode(preferredMode);
   }, [preferredMode]);
 
+  const [bundledSandbox, setBundledSandbox] = useState(false);
+
   useEffect(() => {
     let mounted = true;
-    void invoke<{ profiles: string[] }>('emulator.detect')
+    void invoke<{ profiles: string[]; bundled?: boolean }>('emulator.detect')
       .then((v) => {
         if (mounted) {
-          available(v.profiles || []);
+          const list = v.profiles || [];
+          setBundledSandbox(Boolean(v.bundled));
+          // Put Megumin-Lab first when available so zero-config picks the dedicated sandbox
+          const sorted = list.includes('Megumin-Lab')
+            ? ['Megumin-Lab', ...list.filter((n) => n !== 'Megumin-Lab')]
+            : list;
+          available(sorted);
           pick((old) =>
-            v.profiles?.includes(old) ? old : v.profiles?.[0] || ''
+            sorted.includes(old) ? old : sorted[0] || ''
           );
         }
       })
@@ -481,26 +493,43 @@ export function EmulatorScreenPanel({
     }).catch((err) => message(err instanceof Error ? err.message : String(err)));
   }
 
-  async function launch(onDevice: boolean) {
+  async function launch(onDevice: boolean, startProxy = false) {
+    message(
+      onDevice
+        ? '正在安装并启动当前 APK…'
+        : startProxy
+          ? `正在启动 ${profile || 'Megumin-Lab'} 专属沙箱并联动抓包…`
+          : `正在启动 ${profile || 'Megumin-Lab'} 模拟器并等待系统就绪…`
+    );
     const result = await client.requestJson<{
       deviceId: string;
-      installed: boolean;
-      launched: boolean;
+      installed?: boolean;
+      launched?: boolean;
       launchError?: string;
+      proxyPort?: number;
+      warning?: string;
     }>('/api/dynamic/quick-launch', {
       method: 'POST',
       body: JSON.stringify(
         onDevice
-          ? { deviceId: device, workspaceId: workspace }
-          : { profile, workspaceId: workspace }
+          ? { deviceId: device, workspaceId: workspace || undefined, startProxy }
+          : {
+              profile: profile || undefined,
+              workspaceId: workspace || undefined,
+              startProxy,
+            }
       ),
     });
     refresh();
     choose(result.deviceId);
     reconnect((n) => n + 1);
+    const proxyHint = result.proxyPort ? `（代理端口 :${result.proxyPort} 已联动）` : '';
     message(
       result.launchError ||
-        (result.installed ? 'APK 已安装并启动' : '模拟器已启动就绪')
+        result.warning ||
+        (result.installed
+          ? `APK 已安装并启动${proxyHint}`
+          : `模拟器已启动就绪${proxyHint}`)
     );
   }
 
@@ -581,7 +610,115 @@ export function EmulatorScreenPanel({
       </div>
 
       {/* Live Screen Stage */}
-      <div className={`screen-stage ${kbFocused ? 'kb-active' : ''}`} ref={stageRef}>
+      <div
+        className={`screen-stage ${kbFocused ? 'kb-active' : ''}`}
+        ref={stageRef}
+        onContextMenu={(e) => {
+          ctxMenu.open(
+            e,
+            [
+              {
+                id: 'scr-shot',
+                label: '保存当前设备截图 (PNG)',
+                icon: <Camera size={13} />,
+                disabled: !frame,
+                onSelect: () =>
+                  canvas.current?.toBlob(
+                    (b) => b && download('megumin-screen.png', b)
+                  ),
+              },
+              {
+                id: 'scr-reconnect',
+                label: '重新连接投屏流',
+                icon: <RotateCcw size={13} />,
+                disabled: !hasDevice,
+                onSelect: () => reconnect((n) => n + 1),
+              },
+              { type: 'separator', id: 'sep-scr-mode' },
+              { type: 'header', id: 'hdr-scr-mode', label: '投屏画质流' },
+              ...(
+                [
+                  ['h264', 'H.264 硬件流畅流 (推荐)'],
+                  ['mjpeg', 'JPEG 兼容高速流'],
+                  ['png', 'PNG 逐帧无损流'],
+                ] as [ScreenStreamMode, string][]
+              ).map(([m, label]) => ({
+                id: 'scr-mode-' + m,
+                label,
+                checked: streamMode === m,
+                onSelect: () => setStreamMode(m),
+              })),
+              { type: 'separator', id: 'sep-scr-keys' },
+              { type: 'header', id: 'hdr-scr-keys', label: '设备导航与按键' },
+              {
+                id: 'scr-back',
+                label: '返回上一页 (Back)',
+                icon: <ArrowLeft size={13} />,
+                disabled: !hasDevice,
+                onSelect: () => sendKey('back'),
+              },
+              {
+                id: 'scr-home',
+                label: '回到主屏幕 (Home)',
+                icon: <Home size={13} />,
+                disabled: !hasDevice,
+                onSelect: () => sendKey('home'),
+              },
+              {
+                id: 'scr-recent',
+                label: '多任务切换 (Recents)',
+                icon: <Layers size={13} />,
+                disabled: !hasDevice,
+                onSelect: () => sendKey('recent'),
+              },
+              {
+                id: 'scr-rotate',
+                label: '旋转横竖屏',
+                icon: <RotateCw size={13} />,
+                disabled: !hasDevice,
+                onSelect: () => sendKey('rotate'),
+              },
+              {
+                id: 'scr-notif',
+                label: '下拉通知栏',
+                icon: <Bell size={13} />,
+                disabled: !hasDevice,
+                onSelect: () => sendKey('notifications'),
+              },
+              ...(hasDevice && (workspace || pkg)
+                ? [
+                    { type: 'separator' as const, id: 'sep-scr-app' },
+                    {
+                      id: 'scr-app-launch',
+                      label: `启动应用${pkg ? ` (${pkg})` : ''}`,
+                      icon: <Play size={13} />,
+                      onSelect: () =>
+                        void run(() => appAction('launch', '已直接启动应用')),
+                    },
+                    {
+                      id: 'scr-app-restart',
+                      label: '重启应用 (应用代理更改)',
+                      icon: <RefreshCw size={13} />,
+                      onSelect: () =>
+                        void run(() => appAction('restart', '已重启当前应用')),
+                    },
+                    {
+                      id: 'scr-app-stop',
+                      label: '强制停止应用',
+                      icon: <Square size={12} />,
+                      danger: true,
+                      onSelect: () =>
+                        void run(() =>
+                          appAction('force_stop', '当前应用已强停')
+                        ),
+                    },
+                  ]
+                : []),
+            ],
+            hasDevice ? `设备投屏 · ${device}` : '模拟器投屏'
+          );
+        }}
+      >
         <canvas
           ref={canvas}
           tabIndex={0}
@@ -594,6 +731,7 @@ export function EmulatorScreenPanel({
           }}
           onKeyDown={handleCanvasKeyDown}
           onPointerDown={(e) => {
+            if (e.button !== 0) return;
             e.currentTarget.focus({ preventScroll: true });
             const p = point(e);
             if (p) {
@@ -642,13 +780,36 @@ export function EmulatorScreenPanel({
           <div className="screen-empty">
             <MonitorPlay size={34} style={{ color: 'var(--accent)' }} />
             <strong>
-              {hasDevice ? '正在建立低延迟投屏流…' : '选择或启动 Android 设备'}
+              {hasDevice
+                ? '正在建立低延迟投屏流…'
+                : bundledSandbox
+                  ? 'Megumin 专属沙箱已就绪'
+                  : '选择或启动 Android 设备'}
             </strong>
             <span>
               {hasDevice
                 ? `正在连接 ${device} (${MODE_LABELS[streamMode]})，支持鼠标点击与拖拽滑动`
-                : '支持本机模拟器与 USB 调试真机，连接后可实时触控并一键启停 APK'}
+                : bundledSandbox
+                  ? '点击下方按钮即可后台自动启动 Megumin-Lab 专属沙箱、安装当前 APK 并联动开启抓包代理。'
+                  : '支持本机模拟器与 USB 调试真机，连接后可实时触控并一键启停 APK'}
             </span>
+            {!hasDevice && (profiles.length > 0 || bundledSandbox) && (
+              <div style={{ display: 'flex', gap: 8, marginTop: 6, flexWrap: 'wrap', justifyContent: 'center' }}>
+                <button
+                  type="button"
+                  className="ui-btn sm success"
+                  disabled={busy}
+                  onClick={() =>
+                    onQuickStart
+                      ? onQuickStart(true)
+                      : void run(() => launch(false, true))
+                  }
+                >
+                  <Play size={12} />
+                  {busy ? '正在准备沙箱…' : '一键启动沙箱 + 开启抓包'}
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -754,18 +915,19 @@ export function EmulatorScreenPanel({
             {!profiles.length && <option value="">未检测到本机 AVD</option>}
             {profiles.map((n) => (
               <option key={n} value={n}>
-                {n}
+                {n === 'Megumin-Lab' ? 'Megumin-Lab（项目专属沙箱）' : n}
               </option>
             ))}
           </select>
           <button
             type="button"
             className="ui-btn sm primary"
-            disabled={busy || !profile}
-            onClick={() => void run(() => launch(false))}
+            disabled={busy || (!profile && !bundledSandbox)}
+            onClick={() => void run(() => launch(false, true))}
+            title="后台无弹窗启动专属模拟器、注入抓包代理参数并自动安装当前 APK"
           >
             <Play size={12} />
-            {busy ? '准备中…' : '启动模拟器'}
+            {busy ? '启动中…' : '一键启动沙箱'}
           </button>
         </div>
 

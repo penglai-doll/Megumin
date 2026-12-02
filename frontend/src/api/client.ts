@@ -147,7 +147,7 @@ export class MeguminClient {
         health: {
           status: 'ok',
           engine: 'megumin-preview-demo',
-          version: '0.1.0',
+          version: '0.1.1',
           activeWorkspaceId: DEMO_WORKSPACE.id,
           mcpEndpoint: `${this.baseUrl}/mcp`,
           loadedPlugins: DEMO_PLUGINS.length,

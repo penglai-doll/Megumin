@@ -5,6 +5,32 @@ pub struct Frameworks;
 
 pub(crate) const FRIDA_PID_QUERY: &str = "shell:pidof frida-server megumin-frida-server";
 
+pub async fn host_frida() -> (Option<std::path::PathBuf>, Option<String>) {
+    let binary = if cfg!(windows) { "frida.exe" } else { "frida" };
+    let path = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join(binary))
+        .find(|p| p.is_file());
+    let Some(bin) = &path else {
+        return (None, None);
+    };
+    let mut cli = tokio::process::Command::new(bin);
+    #[cfg(windows)]
+    cli.creation_flags(0x08000000);
+    let version = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        cli.arg("--version").kill_on_drop(true).output(),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .filter(|o| o.status.success())
+    .and_then(|o| String::from_utf8(o.stdout).ok())
+    .map(|v| v.trim().chars().take(80).collect::<String>())
+    .filter(|v| !v.is_empty());
+    (path, version)
+}
+pub const FRIDA_STAGED_QUERY: &str = "if test -f /data/local/tmp/megumin-frida-server || test -f /data/local/tmp/frida-server || command -v frida-server >/dev/null; then echo yes; else echo no; fi";
 pub(crate) async fn script_warning(adb: &AdbClient, device: &str) -> &'static str {
     let Ok(output) = adb.shell(device, FRIDA_PID_QUERY).await else {
         return "无法读取设备 Frida 服务状态。当前会话仅启用选中的遥测探针，自定义脚本未执行。";
@@ -15,17 +41,11 @@ pub(crate) async fn script_warning(adb: &AdbClient, device: &str) -> &'static st
     {
         return "设备未报告正在运行的 Frida 服务。当前会话仅启用选中的遥测探针，自定义脚本未执行。";
     }
-    let mut cli = tokio::process::Command::new("frida");
-    cli.arg("--version")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
-    match tokio::time::timeout(std::time::Duration::from_secs(3), cli.status()).await {
-        Ok(Ok(status)) if status.success() => {
-            "已检测到设备 Frida 服务和本机命令行。当前会话支持选中的遥测探针，自定义脚本未执行。"
+    match host_frida().await {
+        (_, Some(_)) => {
+            "已检测到设备 Frida 服务和本机命令行。当前会话仅启用选中的遥测探针，自定义脚本未执行。"
         }
-        Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+        (None, None) => {
             "设备 Frida 服务已运行，本机未找到 frida-tools。当前会话仅启用选中的遥测探针，自定义脚本未执行。"
         }
         _ => {
@@ -180,8 +200,10 @@ impl MeguminPlugin for Frameworks {
                 adb.shell(device, "shell:pidof lspd"),
                 adb.shell(device, FRIDA_PID_QUERY)
             )?;
+            let staged_cmd = format!("shell:{FRIDA_STAGED_QUERY}");
+            let ((path,version), staged, forward) = tokio::join!(host_frida(), adb.shell(device,&staged_cmd), adb.forward_27042(device));
             return Ok(
-                json!({"magisk":magisk.trim(),"nativeBridge":zygisk.trim(),"lsposedPid":lsposed.trim(),"fridaPid":frida.trim()}),
+                json!({"hostFridaPath":path,"hostFridaVersion":version,"fridaBinaryStaged":staged.ok().map(|s|s.trim()=="yes"),"adbForward27042":forward.ok(),"customJsExecution":false,"magisk":magisk.trim(),"nativeBridge":zygisk.trim(),"lsposedPid":lsposed.trim(),"fridaPid":frida.trim()}),
             );
         }
         if id == "frameworks.logs" {

@@ -19,14 +19,15 @@ async fn transport(listener: &TcpListener, service: &str) -> TcpStream {
     s.write_all(b"OKAY").await.unwrap();
     s
 }
-async fn route(listener: &TcpListener) -> String {
+async fn route(listener:&TcpListener)->String { route_with_kernel(listener).await.0 }
+async fn route_with_kernel(listener: &TcpListener) -> (String, Arc<MeguminKernel>) {
     let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = http.local_addr().unwrap();
     let ai = Arc::new(Harness::new().unwrap());
     let kernel = new_kernel_with_harness(ai.clone()).unwrap();
     kernel.set_mode(PermissionMode::Interactive);
     let state = App {
-        kernel,
+        kernel: kernel.clone(),
         ai,
         addr,
         adb: AdbClient {
@@ -39,7 +40,7 @@ async fn route(listener: &TcpListener) -> String {
         .route("/ws/screen/{device}", get(display))
         .with_state(state);
     tokio::spawn(async move { axum::serve(http, app).await.unwrap() });
-    format!("ws://{addr}")
+    (format!("ws://{addr}"), kernel)
 }
 
 #[tokio::test]
@@ -198,4 +199,22 @@ async fn static_first_picture_keeps_the_h264_recorder_alive() {
     .await
     .unwrap();
     peer.abort();
+}
+
+#[tokio::test]
+async fn revoking_an_idle_terminal_closes_its_adb_transport() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (base, kernel) = route_with_kernel(&listener).await;
+    let _client = tokio_tungstenite::connect_async(format!("{base}/ws/terminal?deviceId=USB42"))
+        .await
+        .unwrap();
+    let mut shell = transport(&listener, "shell:").await;
+    kernel.set_mode(PermissionMode::SafeAudit);
+    kernel.set_mode(PermissionMode::Interactive);
+    let mut byte = [0u8; 1];
+    let n = tokio::time::timeout(std::time::Duration::from_secs(2), shell.read(&mut byte))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(n, 0);
 }

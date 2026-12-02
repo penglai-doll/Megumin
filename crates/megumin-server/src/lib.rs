@@ -43,7 +43,7 @@ pub fn build_kernel(ai: Arc<Harness>, settings_dir: Option<PathBuf>) -> Result<A
     let traffic = Arc::new(megumin_traffic::Traffic::new(
         k.settings.get().unwrap().directory().into(),
         coordinator.clone(),
-    ));
+    ).with_kernel(&k));
     for p in [
         Arc::new(megumin_apk::ApkPlugin) as Arc<dyn MeguminPlugin>,
         Arc::new(megumin_apk::dossier::DossierPlugin),
@@ -80,15 +80,23 @@ pub fn build_kernel(ai: Arc<Harness>, settings_dir: Option<PathBuf>) -> Result<A
     Ok(k)
 }
 pub async fn shutdown_dynamic(kernel: &MeguminKernel) -> Result<()> {
+    kernel.close_device_streams();
     if let Some(engine) =
         kernel.plugin::<megumin_dynamic::HybridDynamicEngine>("plugin.dynamic-instrumentation")
     {
         engine.on_disable();
     }
-    if let Some(traffic) = kernel.plugin::<megumin_traffic::Traffic>("plugin.dynamic-traffic") {
-        traffic.stop().await?;
+    let restored = if let Some(traffic) =
+        kernel.plugin::<megumin_traffic::Traffic>("plugin.dynamic-traffic")
+    {
+        traffic.stop().await.map(|_| ())
+    } else {
+        Ok(())
+    };
+    if let Some(emulator) = kernel.plugin::<megumin_emulator::Emulator>("plugin.emulator") {
+        emulator.shutdown_owned(&kernel.context()).await?;
     }
-    Ok(())
+    restored
 }
 #[derive(Clone)]
 pub(crate) struct App {

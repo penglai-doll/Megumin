@@ -14,9 +14,47 @@ struct Sample {
     last: Option<std::time::Instant>,
 }
 type Buffer = Arc<RwLock<Sample>>;
-fn preview(buf: &Buffer) -> Value {
+fn preview(buf: &Buffer, encoding: &str) -> Value {
+    use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
+    use std::io::Read;
     let b = buf.read();
-    json!({"bytes":b.total,"truncated":b.total>b.bytes.len(),"base64":STANDARD.encode(&b.bytes),"text":std::str::from_utf8(&b.bytes).ok()})
+    let limit = 65536;
+    let decode = |reader: &mut dyn Read| {
+        let mut bytes = Vec::new();
+        let result = reader.take(limit + 1).read_to_end(&mut bytes);
+        (bytes, result)
+    };
+    let decoded = match encoding.trim().to_ascii_lowercase().as_str() {
+        "gzip" => Some(decode(&mut MultiGzDecoder::new(&b.bytes[..]))),
+        "deflate" => {
+            let z = decode(&mut ZlibDecoder::new(&b.bytes[..]));
+            Some(if z.1.is_err() && z.0.is_empty() {
+                decode(&mut DeflateDecoder::new(&b.bytes[..]))
+            } else {
+                z
+            })
+        }
+        _ => None,
+    };
+    let text_truncated = decoded
+        .as_ref()
+        .is_some_and(|(bytes, _)| bytes.len() > limit as usize)
+        || b.total > b.bytes.len();
+    let raw = match &decoded {
+        Some((bytes, result)) if result.is_ok() || (text_truncated && !bytes.is_empty()) => {
+            Some(&bytes[..bytes.len().min(limit as usize)])
+        }
+        Some(_) => None,
+        None => Some(b.bytes.as_slice()),
+    };
+    let text = raw.and_then(|v| match std::str::from_utf8(v) {
+        Ok(text) => Some(text),
+        Err(e) if text_truncated && e.error_len().is_none() => {
+            std::str::from_utf8(&v[..e.valid_up_to()]).ok()
+        }
+        _ => None,
+    });
+    json!({"textTruncated":text_truncated,"bytes":b.total,"truncated":b.total>b.bytes.len(),"base64":STANDARD.encode(&b.bytes),"text":text})
 }
 fn tap(body: Incoming, b: Buffer) -> Body {
     Body::new(body.map_frame(move |frame: Frame<Bytes>| {
@@ -41,19 +79,18 @@ pub(super) struct Captured {
     res: Buffer,
 }
 impl Captured {
-    pub fn tls_error(&mut self) {
+    pub fn error(&mut self, protocol: &str, status: u16, reason: &str) {
         self.meta["waitMs"] = json!(self.started.elapsed().as_secs_f64() * 1000.0);
-        self.meta["protocol"] = json!("https-tls-error");
-        self.meta["status"] = json!(0);
+        self.meta["protocol"] = json!(protocol);
+        self.meta["status"] = json!(status);
         self.meta["responseHeaders"] = json!([]);
         self.meta["mime"] = json!("");
-        self.meta["note"] =
-            json!("TLS 握手失败：请点击「安装 CA 到设备」信任证书，或目标应用启用了 SSL Pinning");
+        self.meta["note"] = json!(reason);
     }
     pub fn detail(&self) -> Value {
         let mut v = self.meta.clone();
-        v["requestBody"] = preview(&self.req);
-        v["responseBody"] = preview(&self.res);
+        v["requestBody"] = preview(&self.req, "");
+        v["responseBody"] = preview(&self.res, v["contentEncoding"].as_str().unwrap_or(""));
         let wait = v["waitMs"].as_f64().unwrap_or(0.0);
         v["durationMs"] = json!(
             self.res
@@ -77,6 +114,8 @@ impl Captured {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
         );
+        self.meta["contentEncoding"] =
+            json!(h.get("content-encoding").and_then(|v| v.to_str().ok()));
         tap(b, self.res.clone())
     }
 }
@@ -87,6 +126,7 @@ pub struct Capture {
     link: SynergyCoordinator,
     session: Arc<RwLock<String>>,
     workspace: String,
+    kernel: std::sync::Weak<megumin_core::MeguminKernel>,
     active: CancellationToken,
 }
 impl Capture {
@@ -102,13 +142,25 @@ impl Capture {
             link: traffic.link.clone(),
             session,
             workspace: workspace_id(ctx),
+            kernel: traffic.kernel.clone(),
             active,
         }
+    }
+    fn workspace_id(&self) -> String {
+        if self.session.read().is_empty()
+            && let Some(k) = self.kernel.upgrade()
+        {
+            return k
+                .active()
+                .map(|w| w.snapshot.read().id.clone())
+                .unwrap_or_default();
+        }
+        self.workspace.clone()
     }
     pub fn request(&self, req: &Request<Incoming>, uri: &Uri) -> Captured {
         Captured {
             started: std::time::Instant::now(),
-            meta: json!({"id":id("flow"),"timestamp":now(),"workspaceId":self.workspace,"sessionId":&*self.session.read(),"method":req.method().as_str(),"url":uri.to_string(),"host":uri.host().unwrap_or(""),"path":uri.path(),"requestHeaders":headers(req.headers()),"protocol":uri.scheme_str().unwrap_or("http")}),
+            meta: json!({"id":id("flow"),"timestamp":now(),"workspaceId":self.workspace_id(),"sessionId":&*self.session.read(),"method":req.method().as_str(),"url":uri.to_string(),"host":uri.host().unwrap_or(""),"path":uri.path(),"requestHeaders":headers(req.headers()),"protocol":uri.scheme_str().unwrap_or("http")}),
             req: Default::default(),
             res: Default::default(),
         }
@@ -119,6 +171,9 @@ impl Capture {
         }
         let meta = flow.meta.clone();
         let mut list = self.streams.write();
+        if self.active.is_cancelled() {
+            return;
+        }
         list.push_front(flow);
         list.truncate(512);
         drop(list);
@@ -136,7 +191,7 @@ impl Capture {
             last: None,
             bytes: bytes.iter().take(16384).copied().collect(),
         }));
-        let meta = json!({"id":id("ws"),"workspaceId":self.workspace,"sessionId":&*self.session.read(),"timestamp":now(),"protocol":"websocket","url":uri.to_string(),"method":"WS","direction":dir,"status":101,"host":uri.host().unwrap_or(""),"path":uri.path(),"mime":if msg.is_text(){"text/plain"}else{"application/octet-stream"}});
+        let meta = json!({"id":id("ws"),"workspaceId":self.workspace_id(),"sessionId":&*self.session.read(),"timestamp":now(),"protocol":"websocket","url":uri.to_string(),"method":"WS","direction":dir,"status":101,"host":uri.host().unwrap_or(""),"path":uri.path(),"mime":if msg.is_text(){"text/plain"}else{"application/octet-stream"}});
         self.publish(Captured {
             started: std::time::Instant::now(),
             meta,
@@ -152,4 +207,52 @@ impl Capture {
             },
         })
     }
+}
+
+#[test]
+fn compressed_previews_are_bounded_and_preserve_raw_bytes() {
+    use flate2::{
+        Compression,
+        write::{DeflateEncoder, GzEncoder, ZlibEncoder},
+    };
+    use std::io::Write;
+    fn test<W: Write>(
+        mut encoder: W,
+        finish: impl FnOnce(W) -> Vec<u8>,
+        encoding: &str,
+        source: &[u8],
+    ) {
+        encoder.write_all(source).unwrap();
+        let raw = finish(encoder);
+        let buf = Arc::new(RwLock::new(Sample {
+            total: raw.len(),
+            bytes: raw.clone(),
+            last: None,
+        }));
+        let got = preview(&buf, encoding);
+        assert_eq!(
+            got["text"].as_str().unwrap().as_bytes(),
+            &source[..source.len().min(65536)]
+        );
+        assert_eq!(got["textTruncated"], source.len() > 65536);
+        assert_eq!(got["base64"], STANDARD.encode(&raw));
+    }
+    test(
+        GzEncoder::new(Vec::new(), Compression::fast()),
+        |w| w.finish().unwrap(),
+        "gzip",
+        &vec![b'x'; 160000],
+    );
+    test(
+        ZlibEncoder::new(Vec::new(), Compression::fast()),
+        |w| w.finish().unwrap(),
+        "deflate",
+        b"hello",
+    );
+    test(
+        DeflateEncoder::new(Vec::new(), Compression::fast()),
+        |w| w.finish().unwrap(),
+        "deflate",
+        b"hello",
+    );
 }

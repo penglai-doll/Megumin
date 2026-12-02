@@ -17,16 +17,12 @@ impl HybridDynamicEngine {
     pub async fn checked_app(&self, id: &str, ctx: &ToolContext) -> Result<DynamicSessionInfo> {
         Ok(self.checked_process(id, ctx).await?.0)
     }
-    async fn checked_process(
-        &self,
-        id: &str,
-        ctx: &ToolContext,
-    ) -> Result<(DynamicSessionInfo, bool)> {
+    fn scoped_session(&self, id: &str, ctx: &ToolContext) -> Result<DynamicSessionInfo> {
         let session = self.current(id)?;
-        ensure!(
-            session.device_id != REPLAY,
-            "select a connected debug device"
-        );
+        Self::check_scope(session, ctx)
+    }
+    fn check_scope(session: DynamicSessionInfo, ctx: &ToolContext) -> Result<DynamicSessionInfo> {
+        ensure!(session.device_id != REPLAY, "请选择在线 ADB 设备");
         let name = ctx
             .workspace()?
             .snapshot
@@ -35,12 +31,28 @@ impl HybridDynamicEngine {
             .package_name
             .clone();
         ensure!(
-            name == session.package_name && identifier(&name),
+            name == session.package_name && valid_package(&name),
             "session does not match the loaded APK"
         );
+        Ok(session)
+    }
+    async fn checked_process(
+        &self,
+        id: &str,
+        ctx: &ToolContext,
+    ) -> Result<(DynamicSessionInfo, bool)> {
+        let session = self.scoped_session(id, ctx)?;
         let processes = self.adb.processes(&session.device_id).await?;
-        let process = process_for(&processes, &name, Some(session.pid))
-            .context("目标进程已结束或 PID 已变更")?;
+        let process = process_for(&processes, &session.package_name, Some(session.pid))
+            .with_context(|| {
+                format!(
+                    "原 PID {} 已退出，当前 PID {}，请重新附加",
+                    session.pid,
+                    process_for(&processes, &session.package_name, None)
+                        .map(|p| p.pid.to_string())
+                        .unwrap_or_else(|| "未运行".into())
+                )
+            })?;
         Ok((session, process.debuggable))
     }
     pub async fn trace_method(&self, args: Value, ctx: &ToolContext) -> Result<Value> {
@@ -150,10 +162,29 @@ impl MeguminPlugin for Monitor {
             .collect()
     }
     async fn invoke_tool(&self, id: &str, a: Value, c: &ToolContext) -> Result<Value> {
-        let (s, debuggable) = self
-            .engine
-            .checked_process(string_arg(&a, "sessionId")?, c)
-            .await?;
+        let sid = string_arg(&a, "sessionId")?;
+        let (s, debuggable) = if id == "sysmon.stream_logcat" {
+            let Ok(session) = self.engine.current(sid) else {
+                return Ok(json!([]));
+            };
+            let session = HybridDynamicEngine::check_scope(session, c)?;
+            let processes = self.engine.adb.processes(&session.device_id).await?;
+            if process_for(&processes, &session.package_name, Some(session.pid)).is_none() {
+                if self.engine.detach(sid).await.is_ok() {
+                    emit(
+                        &c.events,
+                        "dynamic.session_ended",
+                        json!({"sessionId":sid,"deviceId":session.device_id,
+                        "packageName":session.package_name,"pid":session.pid,"currentPid":process_for(&processes,&session.package_name,None).map(|p|p.pid),
+                        "reason":"原进程已退出，请重新附加到当前应用"}),
+                    );
+                }
+                return Ok(json!([]));
+            }
+            (session, false)
+        } else {
+            self.engine.checked_process(sid, c).await?
+        };
         let adb = &self.engine.adb;
         let cmd = match id {
             "inspector.search_loaded_classes" => {
@@ -277,7 +308,15 @@ impl MeguminPlugin for Monitor {
             }
             _ => bail!("unknown monitoring operation"),
         };
-        let text = adb.shell(&s.device_id, &format!("shell:{cmd}")).await?;
+        let text = match adb.shell(&s.device_id, &format!("shell:{cmd}")).await {
+            Err(e)
+                if id == "sysmon.stream_logcat"
+                    && e.downcast_ref::<tokio::time::error::Elapsed>().is_some() =>
+            {
+                return Ok(json!([]));
+            }
+            result => result?,
+        };
         if text.trim_start().starts_with("run-as:") && text.contains("not debuggable") {
             bail!("应用为非调试发行版，请使用可调试构建或导入应用导出的数据");
         }

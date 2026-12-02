@@ -1066,6 +1066,7 @@ checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
 dependencies = [
  "crc32fast",
  "miniz_oxide",
+ "zlib-rs",
 ]
 
 [[package]]
@@ -1765,7 +1766,7 @@ dependencies = [
 
 [[package]]
 name = "megumin-ai"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1782,7 +1783,7 @@ dependencies = [
 
 [[package]]
 name = "megumin-apk"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "asc-arsc",
@@ -1805,7 +1806,7 @@ dependencies = [
 
 [[package]]
 name = "megumin-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1820,7 +1821,7 @@ dependencies = [
 
 [[package]]
 name = "megumin-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1839,7 +1840,7 @@ dependencies = [
 
 [[package]]
 name = "megumin-dex"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "adler2",
  "anyhow",
@@ -1857,7 +1858,7 @@ dependencies = [
 
 [[package]]
 name = "megumin-dynamic"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1879,7 +1880,7 @@ dependencies = [
 
 [[package]]
 name = "megumin-elf"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1897,7 +1898,7 @@ dependencies = [
 
 [[package]]
 name = "megumin-emulator"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "directories",
@@ -1916,7 +1917,7 @@ dependencies = [
 
 [[package]]
 name = "megumin-mcp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "megumin-core",
@@ -1927,7 +1928,7 @@ dependencies = [
 
 [[package]]
 name = "megumin-plugin-api"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1942,7 +1943,7 @@ dependencies = [
 
 [[package]]
 name = "megumin-rules"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1955,7 +1956,7 @@ dependencies = [
 
 [[package]]
 name = "megumin-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "adler2",
  "anyhow",
@@ -1991,11 +1992,12 @@ dependencies = [
 
 [[package]]
 name = "megumin-traffic"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
+ "flate2",
  "futures-util",
  "http-body-util",
  "hyper",
@@ -2016,13 +2018,14 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite 0.29.0",
+ "tower-service",
  "webpki-roots 1.0.12",
  "x509-cert",
 ]
 
 [[package]]
 name = "megumin-wasm-host"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4383,6 +4386,12 @@ dependencies = [
  "memchr",
  "zopfli",
 ]
+
+[[package]]
+name = "zlib-rs"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
 
 [[package]]
 name = "zmij"

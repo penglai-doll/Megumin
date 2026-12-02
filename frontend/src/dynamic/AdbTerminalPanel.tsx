@@ -2,8 +2,9 @@ import { useEffect, useRef, useState } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
-import { RotateCcw, SquareTerminal, Trash2, Zap } from 'lucide-react';
+import { Clipboard, Copy, RotateCcw, SquareTerminal, Trash2, Zap } from 'lucide-react';
 import { usePrefs } from '../settings';
+import { useContextMenu } from '../components/ContextMenu';
 
 const QUICK_COMMANDS: [string, string][] = [
   ['ps -A | head -n 40', '进程列表'],
@@ -16,9 +17,11 @@ const QUICK_COMMANDS: [string, string][] = [
 
 export function AdbTerminalPanel({ device }: { device: string }) {
   const { client, settings, load } = usePrefs();
+  const ctxMenu = useContextMenu();
   const node = useRef<HTMLDivElement>(null);
   const sendCmd = useRef<(raw: string) => void>(() => {});
   const clearTerm = useRef<() => void>(() => {});
+  const getSelectionRef = useRef<() => string>(() => '');
   const [ready, setReady] = useState(false);
   const [reconnectTick, setReconnectTick] = useState(0);
 
@@ -65,6 +68,7 @@ export function AdbTerminalPanel({ device }: { device: string }) {
     let ws: WebSocket | undefined;
     let live = true;
     clearTerm.current = () => term.clear();
+    getSelectionRef.current = () => term.getSelection();
 
     term.writeln('\x1b[33mMEGUMIN Interactive ADB Shell\x1b[0m · 设备: ' + (device || '未选择'));
 
@@ -206,7 +210,63 @@ export function AdbTerminalPanel({ device }: { device: string }) {
           </button>
         </div>
       </div>
-      <div className="xterm-host" ref={node} />
+      <div
+        className="xterm-host"
+        ref={node}
+        onContextMenu={(e) => {
+          const sel = getSelectionRef.current();
+          ctxMenu.open(
+            e,
+            [
+              {
+                id: 'term-copy',
+                label: '复制终端选中内容',
+                icon: <Copy size={13} />,
+                shortcut: 'Ctrl+Shift+C',
+                disabled: !sel,
+                onSelect: () => ctxMenu.copyText(sel),
+              },
+              {
+                id: 'term-paste',
+                label: '粘贴剪贴板到终端',
+                icon: <Clipboard size={13} />,
+                disabled: !ready,
+                onSelect: async () => {
+                  try {
+                    const clip = await navigator.clipboard.readText();
+                    if (clip) sendCmd.current(clip);
+                  } catch {
+                    // ignore clipboard denied
+                  }
+                },
+              },
+              { type: 'separator', id: 'sep-term-1' },
+              {
+                id: 'term-sigint',
+                label: '发送 Ctrl+C 中断当前命令',
+                icon: <Zap size={13} />,
+                danger: true,
+                disabled: !ready,
+                onSelect: () => sendCmd.current('\x03'),
+              },
+              {
+                id: 'term-clear',
+                label: '清空终端屏幕',
+                icon: <Trash2 size={13} />,
+                onSelect: () => clearTerm.current(),
+              },
+              {
+                id: 'term-reconnect',
+                label: '重新连接 ADB Shell',
+                icon: <RotateCcw size={13} />,
+                disabled: !hasDevice,
+                onSelect: () => setReconnectTick((n) => n + 1),
+              },
+            ],
+            'ADB 交互终端'
+          );
+        }}
+      />
     </section>
   );
 }

@@ -1,6 +1,8 @@
 //! Local Android development devices and portable, independently verified sandbox profiles.
 mod assets;
 mod discover;
+#[cfg(windows)]
+mod job;
 use discover::*;
 use megumin_plugin_api::*;
 use std::{
@@ -8,18 +10,28 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
 };
 const ID: &str = "plugin.emulator";
 pub struct Emulator {
     state: PathBuf,
     change: tokio::sync::Mutex<()>,
+    owned: tokio::sync::Mutex<std::collections::BTreeMap<String, OwnedGuest>>,
     last_lab_headless: std::sync::atomic::AtomicBool,
+}
+struct OwnedGuest {
+    child: tokio::process::Child,
+    #[cfg(windows)]
+    _job: std::os::windows::io::OwnedHandle,
+    proxy: Option<String>,
+    token: String,
 }
 impl Emulator {
     pub fn new(state: PathBuf) -> Self {
         Self {
             state,
             change: Default::default(),
+            owned: Default::default(),
             last_lab_headless: Default::default(),
         }
     }
@@ -115,6 +127,81 @@ fn same_certificate(copy: &str, expected: &str) -> bool {
     body(expected).is_some_and(|reference| body(copy).as_ref() == Some(&reference))
 }
 
+/// Reports visible matching certificates. Unreadable stores stay unknown.
+pub async fn certificate_trust(
+    c: &ToolContext,
+    device: &str,
+    pem: &str,
+    hash: &str,
+) -> (Option<bool>, Option<bool>) {
+    if hash.len() != 8 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return (None, None);
+    }
+    async fn contains(
+        c: &ToolContext,
+        device: &str,
+        dir: &str,
+        pem: &str,
+        hash: &str,
+    ) -> Option<bool> {
+        let parent = dir.rsplit_once('/')?.0;
+        let ls = format!(
+            "if test -d {dir}; then ls -1 {dir}; elif test -x {parent} && ! test -e {dir}; then exit 0; else exit 1; fi"
+        );
+        let output = adbcmd(c, Some(device), &["shell", &ls]).await.ok()?;
+        for entry in output.lines().map(str::trim).filter(|s| {
+            s.split_once('.').is_some_and(|(h, n)| {
+                h == hash && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+            })
+        }) {
+            let path = format!("{dir}/{entry}");
+            let contents = adbcmd(c, Some(device), &["shell", "cat", &path])
+                .await
+                .ok()?;
+            if same_certificate(&contents, pem) {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+    let sdk = adbcmd(
+        c,
+        Some(device),
+        &["shell", "getprop", "ro.build.version.sdk"],
+    )
+    .await
+    .ok()
+    .and_then(|v| v.parse::<u32>().ok());
+    let sys = async {
+        let dir = if sdk? >= 34 {
+            "/apex/com.android.conscrypt/cacerts"
+        } else {
+            "/system/etc/security/cacerts"
+        };
+        contains(c, device, dir, pem, hash).await
+    };
+    let user = async {
+        let id = adbcmd(c, Some(device), &["shell", "am", "get-current-user"])
+            .await
+            .ok()?
+            .parse::<u32>()
+            .ok()?;
+        let added = format!("/data/misc/user/{id}/cacerts-added");
+        let removed = format!("/data/misc/user/{id}/cacerts-removed");
+        Some(tokio::join!(
+            contains(c, device, &added, pem, hash),
+            contains(c, device, &removed, pem, hash)
+        ))
+    };
+    let (system, overrides) = tokio::join!(sys, user);
+    let (added, removed) = overrides.unwrap_or_default();
+    let effective = match system {
+        Some(true) => removed.map(|v| !v),
+        other => other,
+    };
+    (effective, added)
+}
+
 /// Stages the public PEM for Android's user-confirmed certificate installation.
 pub async fn stage_user_ca(c: &ToolContext, device: &str, pem: &str, hash: &str) -> Result<Value> {
     let sdk = adbcmd(
@@ -134,12 +221,21 @@ pub async fn stage_user_ca(c: &ToolContext, device: &str, pem: &str, hash: &str)
     } else {
         "/system/etc/security/cacerts"
     };
-    let system_path = format!("{store}/{hash}.0");
-    if let Ok(existing) = adbcmd(c, Some(device), &["shell", "cat", &system_path]).await
-        && same_certificate(&existing, pem)
-    {
+    let (system, user) = certificate_trust(c, device, pem, hash).await;
+    if system == Some(true) {
+        let first = format!("{store}/{hash}.0");
+        let path = adbcmd(c, Some(device), &["shell", "cat", &first])
+            .await
+            .ok()
+            .filter(|v| same_certificate(v, pem))
+            .map(|_| first);
         return Ok(
-            json!({"installedSystem":true,"hash":hash,"path":system_path,"androidSdk":sdk,"message":"已核对系统证书内容"}),
+            json!({"installedSystem":true,"path":path,"hash":hash,"store":store,"androidSdk":sdk,"message":"已核对系统 CA 和当前用户的停用记录"}),
+        );
+    }
+    if user == Some(true) {
+        return Ok(
+            json!({"installedSystem":false,"installedUser":true,"hash":hash,"message":"已核对当前用户信任库中的 CA 证书内容"}),
         );
     }
     let path = "/sdcard/Download/megumin-debug-ca.crt";
@@ -187,19 +283,27 @@ async fn avd_name(c: &ToolContext, serial: &str) -> Result<String> {
     Ok(first.into())
 }
 async fn guest_ready(c: &ToolContext, serial: &str, port: u16, attempts: usize) -> bool {
-    for _ in 0..attempts {
-        if adbcmd(c, Some(serial), &["shell", "getprop", "sys.boot_completed"])
-            .await
-            .is_ok_and(|v| v == "1")
-        {
-            return true;
+    let wait = async {
+        for _ in 0..attempts {
+            if adbcmd(c, Some(serial), &["shell", "getprop", "sys.boot_completed"])
+                .await
+                .is_ok_and(|v| v == "1")
+            {
+                return true;
+            }
+            let _ = megumin_dynamic::adb::AdbClient::default()
+                .register_emulator(port)
+                .await;
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         }
-        let _ = megumin_dynamic::adb::AdbClient::default()
-            .register_emulator(port)
-            .await;
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    }
-    false
+        false
+    };
+    tokio::time::timeout(
+        std::time::Duration::from_secs((attempts as u64).max(5)),
+        wait,
+    )
+    .await
+    .unwrap_or(false)
 }
 async fn verified_guest(c: &ToolContext, serial: &str) -> Result<()> {
     ensure!(
@@ -210,27 +314,76 @@ async fn verified_guest(c: &ToolContext, serial: &str) -> Result<()> {
     ensure!(props == "1", "not an Android Emulator");
     Ok(())
 }
-async fn status(c: &ToolContext, serial: Option<&str>) -> Result<Value> {
+fn image_abis(base: &Path) -> (Option<String>, Vec<String>) {
+    let config =
+        fs::read_to_string(base.join("profiles/Megumin-Lab.avd/config.ini")).unwrap_or_default();
+    let prop = |s: &str, key: &str| {
+        s.lines()
+            .filter_map(|l| l.split_once('='))
+            .find(|(k, _)| k.trim() == key)
+            .map(|(_, v)| v.trim().to_owned())
+    };
+    let abi = prop(&config, "abi.type");
+    let sdk = base.join("sdk");
+    let properties = prop(&config, "image.sysdir.1")
+        .and_then(|s| {
+            let path = PathBuf::from(s);
+            if !path
+                .components()
+                .all(|p| matches!(p, std::path::Component::Normal(_)))
+            {
+                return None;
+            }
+            fs::read_to_string(sdk.join(path).join("build.prop")).ok()
+        })
+        .unwrap_or_default();
+    let abis = prop(&properties, "ro.product.cpu.abilist")
+        .map(|s| s.split(',').map(str::to_owned).collect())
+        .unwrap_or_default();
+    (abi, abis)
+}
+fn snapshot_marker(path: &Path) -> Result<Option<String>> {
+    Ok(match fs::read_to_string(path) {
+        Ok(value) => {
+            let token = value
+                .strip_prefix("/data/local/tmp/megumin_snapshot_")
+                .context("invalid snapshot marker")?;
+            ensure!(
+                token.len() == 32 && token.bytes().all(|c| c.is_ascii_hexdigit()),
+                "invalid snapshot marker"
+            );
+            Some(value)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    })
+}
+fn ready_snapshot(state: &Path) -> bool {
+    state
+        .join("sandbox/avd/Megumin-Lab.avd/snapshots/Megumin-Ready/snapshot.pb")
+        .is_file()
+}
+async fn status(state: &Path, c: &ToolContext, serial: Option<&str>) -> Result<Value> {
     let base = bundle(c);
     let catalog = base.as_ref().map(|p| assets::manifest(p)).transpose();
     let catalog_error = catalog.as_ref().err().map(ToString::to_string);
-    let mut out = json!({"bundle":base,"profile":"Megumin-Lab","components":catalog.ok().flatten().map(|m|m.components).unwrap_or_default(),"catalogError":catalog_error,"device":null});
+    let (abi, abis) = base.as_deref().map(image_abis).unwrap_or_default();
+    let mut out = json!({"bundle":base,"bundled":base.is_some(),"sandboxDir":base,"readySnapshot":ready_snapshot(state),"abi":abi,"abilist":abis,"profile":"Megumin-Lab","components":catalog.ok().flatten().map(|m|m.components).unwrap_or_default(),"catalogError":catalog_error,"device":null});
     if let Some(serial) = serial {
         ensure!(
             megumin_dynamic::screen::local_device(serial),
             "无效设备序列号"
         );
-        let uid = adbcmd(c, Some(serial), &["shell", "id", "-u"]).await?;
-        let qemu = adbcmd(c, Some(serial), &["shell", "getprop", "ro.kernel.qemu"]).await?;
-        ensure!(
-            uid == "0"
-                || qemu == "1"
-                || serial
-                    .strip_prefix("emulator-")
-                    .and_then(|s| s.parse::<u16>().ok())
-                    .is_some(),
-            "请选择已连接的本地模拟器或具有 Root 权限的设备"
-        );
+        let uid = match adbcmd(c, Some(serial), &["shell", "id", "-u"]).await {
+            Ok(uid) => uid,
+            Err(e) => {
+                out["device"] = json!({"serial":serial,"booted":null,"abi":null,"abilist":null,"debuggable":null,
+                    "adbRoot":null,"caSystemTrusted":null,"caUserTrusted":null,"fridaPid":null,"fridaBinaryStaged":null,
+                    "hostFridaVersion":megumin_dynamic::frameworks::host_frida().await.1,"magiskVersion":null,"lsposedRunning":null,
+                    "lsposedDirectoryVisible":null,"httpProxy":null,"adbForward27042":null,"error":format!("{e:#}")});
+                return Ok(out);
+            }
+        };
         out["profile"] = if serial.starts_with("emulator-") {
             json!(avd_name(c, serial).await.ok())
         } else {
@@ -251,7 +404,34 @@ async fn status(c: &ToolContext, serial: Option<&str>) -> Result<Value> {
             read("pidof frida-server megumin-frida-server"),
             read("ls /data/misc/user/0/cacerts-added 2>/dev/null")
         );
-        out["device"] = json!({"serial":serial,"booted":boot=="1","abi":abi,"debuggable":debug=="1","adbRoot":uid=="0","magiskVersion":magisk,"lsposedDirectoryVisible":lsposed=="present","fridaPid":frida,"userCertificateFiles":cert.lines().collect::<Vec<_>>()})
+        let (abis, proxy, staged, lspd, (_, host_version), forward) = tokio::join!(
+            read("getprop ro.product.cpu.abilist"),
+            read("settings get global http_proxy"),
+            read(megumin_dynamic::frameworks::FRIDA_STAGED_QUERY),
+            read("pidof lspd"),
+            megumin_dynamic::frameworks::host_frida(),
+            async {
+                megumin_dynamic::adb::AdbClient::default()
+                    .forward_27042(serial)
+                    .await
+                    .ok()
+            }
+        );
+        let trust = if let Some(plugin) = c
+            .hooks
+            .iter()
+            .find(|p| p.manifest().id == "plugin.dynamic-traffic")
+        {
+            plugin
+                .invoke_tool("traffic.diagnose", json!({"deviceId":serial}), c)
+                .await
+                .unwrap_or_default()
+        } else {
+            Value::Null
+        };
+        out["device"] = json!({"serial":serial,"abilist":abis.split(',').filter(|s|!s.is_empty()).collect::<Vec<_>>(),
+            "caSystemTrusted":trust["caSystemTrusted"],"caUserTrusted":trust["caUserTrusted"],"fridaBinaryStaged":match staged.as_str() {"yes"=>Some(true),"no"=>Some(false),_=>None},
+            "httpProxy":proxy,"adbForward27042":forward,"hostFridaVersion":host_version,"lsposedRunning":lspd.split_whitespace().any(|s|s.parse::<u32>().is_ok()),"booted":boot=="1","abi":abi,"debuggable":debug=="1","adbRoot":uid=="0","magiskVersion":magisk,"lsposedDirectoryVisible":lsposed=="present","fridaPid":frida,"userCertificateFiles":cert.lines().collect::<Vec<_>>()})
     }
     Ok(out)
 }
@@ -265,21 +445,55 @@ async fn prepare_ca(c: &ToolContext, device: &str) -> Result<Value> {
         .invoke_tool("traffic.install_ca_device", json!({"deviceId":device}), c)
         .await
 }
-async fn setup_sandbox(c: &ToolContext, device: &str) -> Result<Value> {
-    let checks = status(c, Some(device)).await?;
+async fn setup_sandbox(emulator: &Emulator, c: &ToolContext, device: &str) -> Result<Value> {
+    let token = emulator
+        .owned
+        .lock()
+        .await
+        .get_mut(device)
+        .and_then(|g| matches!(g.child.try_wait(), Ok(None)).then(|| g.token.clone()));
+    let owned = if let Some(t) = token {
+        adbcmd(c, Some(device), &["shell", "getprop", "qemu.megumin.owner"])
+            .await
+            .is_ok_and(|value| value == t)
+            && verified_guest(c, device).await.is_ok()
+    } else {
+        false
+    };
+    let mut checks = status(&emulator.state, c, Some(device)).await?;
+    if let Some(e) = checks["device"]["error"].as_str() {
+        bail!("{e}");
+    }
+    let mut steps = Vec::new();
+    let mut root = checks["device"]["adbRoot"] == true;
+    if owned && !root && checks["device"]["debuggable"] == true {
+        let result = emulator
+            .provision(c, &json!({"deviceId":device,"component":"adbRoot"}))
+            .await;
+        root = result.as_ref().is_ok_and(|v| v["active"] == true);
+        steps.push(json!({"id":"adbRoot","label":"准备专属调试镜像 adbd","ok":root,"detail":result.err().map(|e|e.to_string())}));
+        if root {
+            checks = status(&emulator.state, c, Some(device)).await?;
+        }
+    } else {
+        steps.push(
+            json!({"id":"adbRoot","label":"检查设备权限","ok":root,"skipped":!root,
+            "detail":if root {"ADB 当前具有 Root 权限"} else {"当前使用普通 ADB shell"}}),
+        );
+    }
     let guest = &checks["device"];
-    let root = guest["adbRoot"] == true;
-    let mut steps = vec![json!({
-        "id":"adbRoot", "label":"检查设备权限", "ok":root, "skipped":false,
-        "detail":if root {"ADB 当前具有 Root 权限"} else {"当前使用普通 ADB shell"}
-    })];
-    let (trusted, user_action, detail) = match prepare_ca(c, device).await {
-        Ok(v) => (
-            v["installedSystem"] == true,
-            v["copied"].is_string(),
-            v["message"].clone(),
-        ),
-        Err(e) => (false, false, json!(e.to_string())),
+    let confirmed = guest["caSystemTrusted"] == true || guest["caUserTrusted"] == true;
+    let (trusted, user_action, detail) = if confirmed {
+        (true, false, json!("已核对设备信任库中的证书内容"))
+    } else {
+        match prepare_ca(c, device).await {
+            Ok(v) => (
+                v["installedSystem"] == true || v["installedUser"] == true,
+                v["copied"].is_string(),
+                v["message"].clone(),
+            ),
+            Err(e) => (false, false, json!(e.to_string())),
+        }
     };
     steps.push(json!({"id":"ca","label":"核对证书并准备用户导入","ok":trusted,"skipped":false,"detail":detail}));
     let frida = guest["fridaPid"].as_str().is_some_and(|s| !s.is_empty());
@@ -300,8 +514,30 @@ async fn setup_sandbox(c: &ToolContext, device: &str) -> Result<Value> {
     ] {
         steps.push(json!({"id":id,"label":label,"ok":present,"skipped":!present,"detail":if present {"已检测到"} else {"当前未检测到"}}));
     }
+    steps.push(json!({"id":"adbForward27042","label":"检查 Frida 端口转发","ok":guest["adbForward27042"],"skipped":false}));
+    if owned && guest["fridaBinaryStaged"] != true {
+        let result = emulator
+            .provision(c, &json!({"deviceId":device,"component":"frida"}))
+            .await;
+        steps.push(json!({"id":"stageFrida","label":"校验并复制沙箱组件","ok":result.is_ok(),"detail":result.map(|v|v["message"].clone()).unwrap_or_else(|e|json!(e.to_string()))}));
+    }
+    let saved = ready_snapshot(&emulator.state);
+    if owned && !saved && trusted && guest["booted"] == true {
+        let result = emulator
+            .snapshot(
+                c,
+                device,
+                "Megumin-Lab",
+                &json!({"action":"save","name":"Megumin-Ready"}),
+            )
+            .await;
+        steps.push(json!({"id":"readySnapshot","ok":result.is_ok(),"detail":result.err().map(|e|e.to_string())}));
+    } else {
+        steps.push(json!({"id":"readySnapshot","ok":saved,"skipped":true,"detail":if saved {"已有快照"} else {"专属沙箱启动且 CA 核对完成后可保存就绪快照"}}));
+    }
     Ok(
-        json!({"deviceId":device,"ready":trusted && frida && root,"userActionRequired":user_action,"steps":steps}),
+        json!({"deviceId":device,"ready":trusted && frida && root,"userActionRequired":user_action,"owned":owned,
+            "manual":["用户 CA 安装确认","启动 Frida 服务及配置转发","Magisk 与 LSPosed 激活"],"steps":steps}),
     )
 }
 async fn install_workspace(c: &ToolContext, id: &str) -> Result<()> {
@@ -343,13 +579,92 @@ async fn app_action(c:&ToolContext,id:&str,a:&Value)->Result<Value>{
     ensure!(result.contains("Events injected: 1"),"启动失败：{result}");
     Ok(json!({"result":result,"packageName":package,"installed":action=="install","launched":true}))
 }
+fn free_console(lab: bool) -> Result<u16> {
+    let range = if lab { 5580..=5680 } else { 5554..=5682 };
+    range
+        .step_by(2)
+        .find(|p| {
+            let Ok(_console) = std::net::TcpListener::bind(("127.0.0.1", *p)) else {
+                return false;
+            };
+            std::net::TcpListener::bind(("127.0.0.1", *p + 1)).is_ok()
+        })
+        .context("没有空闲的模拟器端口对")
+}
+fn proxy_url(raw: &str) -> Result<&str> {
+    let u = reqwest::Url::parse(raw).context("无效的 HTTP 代理地址")?;
+    ensure!(
+        u.scheme() == "http"
+            && u.host().is_some()
+            && u.path() == "/"
+            && u.query().is_none()
+            && u.fragment().is_none()
+            && u.username().is_empty()
+            && u.password().is_none(),
+        "请输入不含凭证和路径的 HTTP 代理地址"
+    );
+    Ok(raw)
+}
 impl Emulator {
+    pub async fn owned_endpoint(&self, serial: Option<&str>) -> Option<(String, Option<String>)> {
+        self.owned.lock().await.iter_mut().find_map(|(id, g)| {
+            (serial.is_none_or(|s| s == id) && matches!(g.child.try_wait(), Ok(None)))
+                .then(|| (id.clone(), g.proxy.clone()))
+        })
+    }
+    async fn close_guest(c: &ToolContext, serial: &str, guest: &mut OwnedGuest) -> Result<()> {
+        use tokio::time::{Duration, timeout};
+        if guest.child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        // The serial can be reused after unplugging ADB. Confirm the launch nonce before addressing a device.
+        if timeout(
+            Duration::from_secs(2),
+            adbcmd(c, Some(serial), &["shell", "getprop", "qemu.megumin.owner"]),
+        )
+        .await
+        .is_ok_and(|r| r.is_ok_and(|v| v == guest.token))
+        {
+            let _ = timeout(
+                Duration::from_secs(3),
+                adbcmd(c, Some(serial), &["emu", "kill"]),
+            )
+            .await;
+            if timeout(Duration::from_secs(6), guest.child.wait())
+                .await
+                .is_ok_and(|r| r.is_ok())
+            {
+                return Ok(());
+            }
+        }
+        guest.child.kill().await?;
+        Ok(())
+    }
+    pub async fn shutdown_owned(&self, c: &ToolContext) -> Result<()> {
+        let _lock = self.change.lock().await;
+        let mut owned = self.owned.lock().await;
+        let mut errors = Vec::new();
+        for serial in owned.keys().cloned().collect::<Vec<_>>() {
+            if let Some(guest) = owned.get_mut(&serial) {
+                match Self::close_guest(c, &serial, guest).await {
+                    Ok(()) => {
+                        owned.remove(&serial);
+                    }
+                    Err(e) => errors.push(format!("{serial}: {e}")),
+                }
+            }
+        }
+        ensure!(errors.is_empty(), "{}", errors.join(", "));
+        Ok(())
+    }
     async fn launch(&self, c: &ToolContext, a: &Value, snapshot: Option<&str>) -> Result<Value> {
         let name = string_arg(a, "profile")?;
         ensure!(valid_name(name), "invalid profile");
-        let full = name == "Megumin-Lab" && bundle(c).is_some();
-        let home = if full {
-            profile_home(&self.state, &bundle(c).unwrap())?
+        let bundled = (name == "Megumin-Lab").then(|| bundle(c)).flatten();
+        let full = bundled.is_some();
+        let headless = a["headless"].as_bool().unwrap_or(full);
+        let home = if let Some(base) = &bundled {
+            profile_home(&self.state, base)?
         } else {
             avd_dirs()
                 .into_iter()
@@ -357,13 +672,20 @@ impl Emulator {
                 .context("AVD profile unavailable")?
         };
         let runtime = &c.settings.runtime;
-        let gpu = a.get("gpu").map(|v| v.as_str().context("GPU 模式须为字符串")).transpose()?.unwrap_or(&runtime.emulator_gpu);
+        let gpu = a
+            .get("gpu")
+            .map(|v| v.as_str().context("GPU 模式须为字符串"))
+            .transpose()?
+            .unwrap_or(&runtime.emulator_gpu);
         ensure!(RuntimeSettings::valid_gpu(gpu), "未知 GPU 模式");
-        if name == "Megumin-Lab" {
+        if full {
             let ini = home.join("Megumin-Lab.ini");
-            let config = fs::read_to_string(ini)?.lines()
-                .find_map(|line| line.trim().strip_prefix("path=")).map(PathBuf::from)
-                .unwrap_or_else(|| home.join("Megumin-Lab.avd")).join("config.ini");
+            let config = fs::read_to_string(ini)?
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("path="))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join("Megumin-Lab.avd"))
+                .join("config.ini");
             sync_hardware(&config, runtime)?;
         }
         let root = sdk(c, full).context("Android emulator runtime unavailable")?;
@@ -371,20 +693,43 @@ impl Emulator {
         let mut cmd = command(&bin);
         cmd.kill_on_drop(false)
             .args(["-avd", name, "-no-metrics", "-no-boot-anim"])
-            .args(["-gpu", gpu, "-cores", &runtime.emulator_cores.to_string(), "-memory", &runtime.emulator_memory_mb.to_string()])
+            .args([
+                "-gpu",
+                gpu,
+                "-cores",
+                &runtime.emulator_cores.to_string(),
+                "-memory",
+                &runtime.emulator_memory_mb.to_string(),
+            ])
             .env("ANDROID_AVD_HOME", home)
             .env("ANDROID_HOME", &root)
             .env("ANDROID_SDK_ROOT", &root);
-        if full || a["headless"] == true {
+        if full && a["httpProxy"].is_null() {
+            cmd.env_remove("http_proxy").env_remove("HTTP_PROXY");
+        }
+        if full || headless {
             cmd.args(["-no-snapshot-save", "-no-audio"]);
         }
-        if let Some(name) = snapshot {
+        let ready =
+            full && snapshot.is_none() && a["coldBoot"] != true && ready_snapshot(&self.state);
+        let selected = snapshot.or(ready.then_some("Megumin-Ready"));
+        if let Some(name) = selected {
             cmd.args(["-snapshot", name]);
+        } else if full {
+            cmd.arg("-no-snapshot-load");
         }
-        if a["headless"] == true {
+        if let Some(proxy) = a["httpProxy"].as_str() {
+            cmd.args(["-http-proxy", proxy_url(proxy)?]);
+        }
+        if headless {
             cmd.arg("-no-window");
         }
-        if let Some(port) = a["port"].as_u64() {
+        let port = match a["port"].as_u64() {
+            Some(p) => Some(u16::try_from(p)?),
+            None if full => Some(free_console(true)?),
+            None => None,
+        };
+        if let Some(port) = port {
             ensure!(
                 (5554..=5682).contains(&port) && port % 2 == 0,
                 "invalid console port"
@@ -398,52 +743,310 @@ impl Emulator {
             .open(self.state.join("emulator.log"))?;
         cmd.stderr(Stdio::from(log.try_clone()?))
             .stdout(Stdio::from(log));
+        let token = id("lab");
+        if full {
+            let serial = format!("emulator-{}", port.unwrap());
+            if let Some(guest) = self.owned.lock().await.get_mut(&serial) {
+                ensure!(
+                    guest.child.try_wait()?.is_some(),
+                    "专属模拟器已经在此端口运行"
+                );
+            }
+            cmd.args(["-prop", &format!("qemu.megumin.owner={token}")]);
+        }
+        let log_offset = fs::metadata(self.state.join("emulator.log"))?.len();
+        #[cfg(windows)]
+        let job = if full { Some(job::create()?) } else { None };
+        cmd.kill_on_drop(full);
+        #[cfg(windows)]
+        let mut proc = match job.as_ref() {
+            Some(job) => job::start(&mut cmd, job)?,
+            None => cmd.spawn()?,
+        };
+        #[cfg(not(windows))]
         let mut proc = cmd.spawn()?;
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-        ensure!(
-            proc.try_wait()?.is_none(),
-            "emulator exited; see emulator.log"
-        );
+        if proc.try_wait()?.is_some() {
+            #[cfg(windows)]
+            drop(job);
+            if ready {
+                let mut cold = a.clone();
+                cold["coldBoot"] = json!(true);
+                let mut result = Box::pin(self.launch(c, &cold, None)).await?;
+                result["snapshotFallback"] = json!(true);
+                return Ok(result);
+            }
+            bail!("模拟器进程提前退出，请检查 emulator.log");
+        }
         if full {
             self.last_lab_headless
-                .store(a["headless"] == true, std::sync::atomic::Ordering::Relaxed);
+                .store(headless, std::sync::atomic::Ordering::Relaxed);
         }
         let pid = proc.id();
-        tokio::spawn(async move {
-            let _ = proc.wait().await;
-        });
-        Ok(json!({"profile":name,"pid":pid,"status":"starting"}))
-    }
-    async fn quick_launch(&self,c:&ToolContext,a:&Value)->Result<Value>{
-        let (serial,started)=if let Some(s)=a["deviceId"].as_str().filter(|s|!s.is_empty()){
-            ensure!(megumin_dynamic::screen::local_device(s),"无效设备序列号");(s.to_string(),false)
-        }else{
-            let profile=string_arg(a,"profile")?;
-            let _=adbcmd(c,None,&["start-server"]).await?;
-            let devices=megumin_dynamic::adb::AdbClient::default().devices().await?;
-            let mut existing=None;
-            for d in devices.iter().filter(|d|d.id.starts_with("emulator-")){
-                if avd_name(c,&d.id).await.is_ok_and(|s|s==profile){existing=Some(d.id.clone());break}
-            }
-            if let Some(serial)=existing{(serial,false)}else{
-                let port=(5554u16..5682).step_by(2).find(|p|std::net::TcpListener::bind(("127.0.0.1",*p)).is_ok() && std::net::TcpListener::bind(("127.0.0.1",*p+1)).is_ok()).context("没有空闲的模拟器端口")?;
-                self.launch(c,&json!({"profile":profile,"port":port,"headless":true}),None).await?;
-                (format!("emulator-{port}"),true)
-            }
-        };
-        let mut booted=false;
-        for _ in 0..180{
-            if adbcmd(c,Some(&serial),&["shell","getprop","sys.boot_completed"]).await.is_ok_and(|s|s=="1"){booted=true;break}
-            if started && let Some(port)=serial.strip_prefix("emulator-").and_then(|v|v.parse().ok()){let _=megumin_dynamic::adb::AdbClient::default().register_emulator(port).await;}
-            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        let serial = port.map(|p| format!("emulator-{p}"));
+        if full {
+            let mut owned = self.owned.lock().await;
+            owned.retain(|_, v| !matches!(v.child.try_wait(), Ok(Some(_))));
+            owned.insert(
+                serial.clone().unwrap(),
+                OwnedGuest {
+                    child: proc,
+                    #[cfg(windows)]
+                    _job: job.unwrap(),
+                    proxy: a["httpProxy"].as_str().map(str::to_owned),
+                    token,
+                },
+            );
+        } else {
+            tokio::spawn(async move {
+                let _ = proc.wait().await;
+            });
         }
-        ensure!(booted,"等待模拟器启动超时");
-        if c.active.is_none(){return Ok(json!({"deviceId":serial,"started":started,"installed":false}))}
-        let w=c.workspace()?;
-        if let Some(expected)=a["workspaceId"].as_str(){ensure!(w.snapshot.read().id==expected,"活动样本已切换")}
-        install_workspace(c,&serial).await?;
-        let launched=app_action(c,&serial,&json!({"action":"restart"})).await;
-        Ok(json!({"deviceId":serial,"started":started,"installed":true,"launched":launched.is_ok(),"launchError":launched.err().map(|e|e.to_string())}))
+        if ready {
+            let serial = serial.as_deref().unwrap();
+            let port = port.unwrap();
+            let ready = guest_ready(c, serial, port, 60).await;
+            if !ready {
+                let mut owned = self.owned.lock().await;
+                if let Some(g) = owned.get_mut(serial) {
+                    Self::close_guest(c, serial, g).await?;
+                }
+                owned.remove(serial);
+                drop(owned);
+                let mut cold = a.clone();
+                cold["coldBoot"] = json!(true);
+                cold["port"] = json!(port);
+                let mut result = Box::pin(self.launch(c, &cold, None)).await?;
+                result["snapshotFallback"] = json!(true);
+                return Ok(result);
+            }
+            use std::io::{Read, Seek, SeekFrom};
+            let mut file = fs::File::open(self.state.join("emulator.log"))?;
+            file.seek(SeekFrom::Start(log_offset))?;
+            let mut bytes = Vec::new();
+            file.take(1024 * 1024).read_to_end(&mut bytes)?;
+            let reported =
+                String::from_utf8_lossy(&bytes).contains("Snapshot 'Megumin-Ready' loaded");
+            let marker = snapshot_marker(
+                &self
+                    .state
+                    .join("sandbox/snapshot-markers/Megumin-Ready.txt"),
+            )?;
+            let restored = if let Some(path) = marker {
+                let found = adbcmd(c, Some(serial), &["shell", "test", "-f", &path])
+                    .await
+                    .is_ok();
+                if found {
+                    adbcmd(c, Some(serial), &["shell", "rm", "-f", &path]).await?;
+                    // Android may restore boot properties from the saved guest state.
+                    let actual =
+                        adbcmd(c, Some(serial), &["shell", "getprop", "qemu.megumin.owner"])
+                            .await?;
+                    if actual.starts_with("lab_")
+                        && let Some(g) = self.owned.lock().await.get_mut(serial)
+                    {
+                        g.token = actual;
+                    }
+                }
+                found
+            } else {
+                reported
+            };
+            return Ok(
+                json!({"profile":name,"deviceId":serial,"pid":pid,"status":"booted","snapshot":selected,
+                "snapshotLoaded":restored,"snapshotFallback":!restored}),
+            );
+        }
+        Ok(
+            json!({"profile":name,"deviceId":serial,"pid":pid,"status":"starting","snapshot":selected}),
+        )
+    }
+    async fn quick_launch(&self, c: &ToolContext, a: &Value) -> Result<Value> {
+        let mut acquired = None;
+        let result = self.launch_workspace(c, a, &mut acquired).await;
+        if result.is_err()
+            && let Some((traffic, capture)) = acquired
+        {
+            let stopped = traffic
+                .invoke_tool("traffic.stop_proxy", json!({"captureId":capture}), c)
+                .await;
+            if let Some(warning) = stopped?.get("restoreWarning").and_then(Value::as_str) {
+                return result.context(warning.to_owned());
+            }
+        }
+        result
+    }
+    async fn launch_workspace(
+        &self,
+        c: &ToolContext,
+        a: &Value,
+        acquired: &mut Option<(Arc<dyn MeguminPlugin>, String)>,
+    ) -> Result<Value> {
+        if let Some(expected) = a["workspaceId"].as_str() {
+            ensure!(
+                c.workspace()?.snapshot.read().id == expected,
+                "活动样本已切换"
+            );
+        }
+        let mut steps = Vec::new();
+        let requested = a["deviceId"].as_str().filter(|s| !s.is_empty());
+        let mut existing = requested.map(str::to_owned);
+        let profile = if let Some(serial) = requested {
+            ensure!(
+                megumin_dynamic::screen::local_device(serial) && !serial.starts_with("sim-"),
+                "请选择在线 ADB 设备"
+            );
+            if serial.starts_with("emulator-") {
+                Some(avd_name(c, serial).await?)
+            } else {
+                None
+            }
+        } else {
+            let name = if let Some(name) = a["profile"].as_str().filter(|s| !s.is_empty()) {
+                name.to_owned()
+            } else if bundle(c).is_some() {
+                "Megumin-Lab".into()
+            } else {
+                avd_dirs()
+                    .iter()
+                    .flat_map(|p| names(p))
+                    .min()
+                    .context("未发现可用的本地 AVD 或内置沙箱")?
+            };
+            ensure!(valid_name(&name), "无效 AVD 名称");
+            adbcmd(c, None, &["start-server"]).await?;
+            let devices = megumin_dynamic::adb::AdbClient::default().devices().await?;
+            for d in devices
+                .iter()
+                .filter(|d| d.status == "online" && d.id.starts_with("emulator-"))
+            {
+                if avd_name(c, &d.id).await.as_deref().is_ok_and(|n| n == name) {
+                    if name == "Megumin-Lab" && bundle(c).is_some() {
+                        let token = self.owned.lock().await.get_mut(&d.id).and_then(|g| {
+                            matches!(g.child.try_wait(), Ok(None)).then(|| g.token.clone())
+                        });
+                        if token.is_none()
+                            || adbcmd(c, Some(&d.id), &["shell", "getprop", "qemu.megumin.owner"])
+                                .await
+                                .ok()
+                                != token
+                        {
+                            continue;
+                        }
+                    }
+                    existing = Some(d.id.clone());
+                    break;
+                }
+            }
+            Some(name)
+        };
+        let mut http_proxy = a["httpProxy"]
+            .as_str()
+            .map(proxy_url)
+            .transpose()?
+            .map(str::to_owned);
+        let mut proxy_port = http_proxy
+            .as_deref()
+            .and_then(|v| reqwest::Url::parse(v).ok()?.port_or_known_default());
+        let owned_proxy = if let Some(serial) = existing.as_deref() {
+            let mut owned = self.owned.lock().await;
+            owned.get_mut(serial).and_then(|g| {
+                if matches!(g.child.try_wait(), Ok(None)) {
+                    g.proxy.clone()
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        ensure!(
+            existing.is_none() || http_proxy.is_none() || http_proxy == owned_proxy,
+            "已有模拟器须在启动时设置 httpProxy"
+        );
+        if a["startProxy"] == true {
+            ensure!(
+                http_proxy.is_none(),
+                "startProxy 与显式 httpProxy 请选择一项"
+            );
+            let traffic = c
+                .hooks
+                .iter()
+                .find(|p| p.manifest().id == "plugin.dynamic-traffic")
+                .context("请启用流量插件")?;
+            let tunnel = existing.is_none() || owned_proxy.is_some();
+            let proxy = traffic
+                .invoke_tool(
+                    "traffic.start_proxy",
+                    json!({"reuse":true,"autoConfigureAdbProxy":!tunnel,"deviceId":existing}),
+                    c,
+                )
+                .await?;
+            if proxy["started"] == true {
+                *acquired = Some((traffic.clone(), string_arg(&proxy, "captureId")?.to_owned()));
+            }
+            let port = proxy[if tunnel { "tunnelPort" } else { "port" }]
+                .as_u64()
+                .context("代理未返回端口")?;
+            proxy_port = Some(u16::try_from(port)?);
+            http_proxy = Some(format!("http://127.0.0.1:{port}"));
+            ensure!(
+                owned_proxy.is_none() || http_proxy == owned_proxy,
+                "模拟器绑定的隧道端口已变更，请重新启动此模拟器"
+            );
+            steps.push(json!({"id":"proxy","ok":true,"mode":if tunnel {"tcpTunnel"} else {"androidSystem"},"port":port,"restoreWarning":proxy["restoreWarning"]}));
+        }
+        let started = existing.is_none();
+        let serial = if let Some(id) = existing {
+            let wait = async {
+                loop {
+                    if adbcmd(c, Some(&id), &["shell", "getprop", "sys.boot_completed"]).await?
+                        == "1"
+                    {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(120), wait)
+                .await
+                .context("所选设备尚未完成启动")??;
+            id
+        } else {
+            let lab = profile.as_deref() == Some("Megumin-Lab");
+            let port = free_console(lab)?;
+            let serial = format!("emulator-{port}");
+            let opts =
+                json!({"profile":profile,"port":port,"headless":true,"httpProxy":http_proxy});
+            let boot = self.launch(c, &opts, None).await?;
+            if boot["snapshotFallback"] == true {
+                steps.push(json!({"id":"coldBootFallback","ok":true}));
+            }
+            if boot["status"] != "booted" {
+                ensure!(
+                    guest_ready(c, &serial, port, 180).await,
+                    "等待模拟器启动超时"
+                );
+            }
+            serial
+        };
+        steps.push(json!({"id":"boot","ok":true,"started":started}));
+        let mut launched = false;
+        let mut launch_error = None;
+        let installed = c.active.is_some();
+        if installed {
+            install_workspace(c, &serial).await?;
+            steps.push(json!({"id":"install","ok":true}));
+            match app_action(c, &serial, &json!({"action":"launch"})).await {
+                Ok(_) => launched = true,
+                Err(e) => launch_error = Some(e.to_string()),
+            }
+            steps.push(json!({"id":"launch","ok":launched,"error":launch_error}));
+        }
+        Ok(
+            json!({"deviceId":serial,"profile":profile,"started":started,"installed":installed,"launched":launched,
+            "launchError":launch_error,"proxyPort":proxy_port,"sandboxReady":self.owned_endpoint(Some(&serial)).await.is_some(),"steps":steps}),
+        )
     }
     async fn snapshot(
         &self,
@@ -502,20 +1105,7 @@ impl Emulator {
             .strip_prefix("emulator-")
             .context("expected emulator serial")?
             .parse()?;
-        let marker = match fs::read_to_string(&marker_file) {
-            Ok(value) => {
-                let token = value
-                    .strip_prefix("/data/local/tmp/megumin_snapshot_")
-                    .context("invalid snapshot marker")?;
-                ensure!(
-                    token.len() == 32 && token.bytes().all(|c| c.is_ascii_hexdigit()),
-                    "invalid snapshot marker"
-                );
-                Some(value)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
-        };
+        let marker=snapshot_marker(&marker_file)?;
         let mut restarted = true;
         // On Windows, WHPX can terminate the emulator process during a live restore.
         // Its named-snapshot startup path also supports snapshots from previous releases.
@@ -542,12 +1132,19 @@ impl Emulator {
                 tokio::net::TcpStream::connect(console).await.is_err(),
                 "original emulator is still active"
             );
+            let proxy = {
+                let mut owned = self.owned.lock().await;
+                if let Some(guest)=owned.get_mut(serial) {
+                    Self::close_guest(c,serial,guest).await?;
+                }
+                owned.remove(serial).and_then(|g|g.proxy.clone())
+            };
             let headless = self
                 .last_lab_headless
                 .load(std::sync::atomic::Ordering::Relaxed);
             self.launch(
                 c,
-                &json!({"profile":profile,"port":port,"headless":headless}),
+                &json!({"profile":profile,"port":port,"headless":headless,"httpProxy":proxy}),
                 Some(name),
             )
             .await?;
@@ -642,6 +1239,10 @@ impl Emulator {
                     &["push", path.to_str().context("invalid path")?, dst],
                 )
                 .await?;
+                let manifest=assets::manifest(&base)?;
+                let expected=&manifest.files.iter().find(|e|e.path=="modules/frida-server-17.9.5-android-x86_64").context("缺少组件摘要")?.sha256;
+                let checksum=adbcmd(c, Some(serial), &["shell","sha256sum",dst]).await?;
+                ensure!(checksum.split_whitespace().next().is_some_and(|v|v.eq_ignore_ascii_case(expected)), "设备组件 SHA-256 不符");
                 adbcmd(c, Some(serial), &["shell", "chmod", "0755", dst]).await?;
                 let version = adbcmd(c, Some(serial), &["shell", dst, "--version"]).await?;
                 ensure!(
@@ -684,7 +1285,7 @@ impl MeguminPlugin for Emulator {
         let d = json!({"deviceId":s});
         [
             ("setup_sandbox","检查模拟器并准备用户证书导入","DynamicInstrument",d.clone(),vec!["deviceId"]),
-            ("quick_launch","启动模拟器并安装当前 APK","DynamicInstrument",json!({"deviceId":s,"profile":s,"workspaceId":s}),vec![]),
+            ("quick_launch","启动模拟器并安装当前 APK","DynamicInstrument",json!({"deviceId":s,"profile":s,"workspaceId":s,"httpProxy":s,"startProxy":{"type":"boolean"}}),vec![]),
             ("app_action","管理设备应用","DynamicInstrument",json!({"deviceId":s,"action":s,"workspaceId":s,"packageName":s}),vec!["deviceId","action"]),
             (
                 "detect",
@@ -704,7 +1305,7 @@ impl MeguminPlugin for Emulator {
                 "launch",
                 "Launch selected AVD",
                 "DynamicInstrument",
-                json!({"profile":s,"port":{"type":"integer"},"gpu":{"type":"string","enum":["auto","host","angle_indirect","swiftshader_indirect"]},"headless":{"type":"boolean"}}),
+                json!({"profile":s,"httpProxy":s,"port":{"type":"integer"},"gpu":{"type":"string","enum":["auto","host","angle_indirect","swiftshader_indirect"]},"headless":{"type":"boolean"}}),
                 vec!["profile"],
             ),
             (
@@ -764,7 +1365,11 @@ impl MeguminPlugin for Emulator {
     async fn invoke_tool(&self, id: &str, a: Value, c: &ToolContext) -> Result<Value> {
         match id {
             "emulator.detect" => return Ok(detect(c).await),
-            "emulator.sandbox_status" => return status(c, a["deviceId"].as_str()).await,
+            "emulator.sandbox_status" => {
+                let owned=self.owned_endpoint(a["deviceId"].as_str()).await;
+                let serial=a["deviceId"].as_str().or_else(||owned.as_ref().map(|(id,_)|id.as_str()));
+                return status(&self.state,c,serial).await;
+            }
             "emulator.verify" => {
                 return assets::verify(
                     bundle(c).context("offline sandbox unavailable")?,
@@ -789,7 +1394,7 @@ impl MeguminPlugin for Emulator {
         }
         let _lock = self.change.lock().await;
         let result = match id {
-            "emulator.setup_sandbox" => setup_sandbox(c, string_arg(&a, "deviceId")?).await?,
+            "emulator.setup_sandbox" => setup_sandbox(self,c, string_arg(&a, "deviceId")?).await?,
             "emulator.bind" => {
                 let addr = local_addr(string_arg(&a, "address")?)?.to_string();
                 let out = adbcmd(c, None, &["connect", &addr]).await?;

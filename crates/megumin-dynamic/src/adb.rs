@@ -75,6 +75,42 @@ impl AdbClient {
         );
         Ok(String::from_utf8_lossy(&b).into_owned())
     }
+    pub async fn online(&self, device: &str) -> Result<bool> {
+        let mut s = self.service(None, "host:devices").await?;
+        let data = timeout(Duration::from_secs(2), packet(&mut s)).await??;
+        Ok(std::str::from_utf8(&data)?
+            .lines()
+            .any(|line| line.split_whitespace().eq([device, "device"])))
+    }
+    pub async fn forward_27042(&self, device: &str) -> Result<bool> {
+        let mut s = self.service(None, "host:list-forward").await?;
+        let data = timeout(Duration::from_secs(2), packet(&mut s)).await??;
+        Ok(std::str::from_utf8(&data)?
+            .lines()
+            .any(|l| l.split_whitespace().eq([device, "tcp:27042", "tcp:27042"])))
+    }
+    pub async fn proxy_state(
+        &self,
+        device: &str,
+        port: Option<u16>,
+    ) -> Result<(String, Option<bool>)> {
+        let value = self
+            .shell(device, "shell:settings get global http_proxy")
+            .await?;
+        let reverse = if let Some(port) = port {
+            let mut s = self.service(Some(device), "reverse:list-forward").await?;
+            let data = timeout(Duration::from_secs(2), packet(&mut s)).await??;
+            let needle = format!("tcp:{port}");
+            Some(
+                std::str::from_utf8(&data)?
+                    .lines()
+                    .any(|l| l.split_whitespace().skip(1).eq([&needle, &needle])),
+            )
+        } else {
+            None
+        };
+        Ok((value.trim().into(), reverse))
+    }
     pub async fn devices(&self) -> Result<Vec<DynamicDevice>> {
         let mut s = self.service(None, "host:devices-l").await?;
         let bytes = timeout(Duration::from_secs(2), packet(&mut s)).await??;

@@ -83,3 +83,87 @@ async fn spawn_and_observe_release_process_without_jdwp() {
         engine.invoke_tool("dynamic.detach",json!({"sessionId":result["sessionId"]}),&c).await.unwrap();
     }).await.unwrap();
 }
+
+#[tokio::test]
+async fn attach_defaults_spawn_then_stale_pid_poll_ends_quietly() -> Result<()> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let mut engine = HybridDynamicEngine::default();
+    engine.adb.address = listener.local_addr()?;
+    let (stop, wait) = tokio::sync::oneshot::channel();
+    let peer = tokio::spawn(async move {
+        for (cmd, body) in [
+            ("shell:ps -A", "USER PID NAME\n"),
+            ("track-jdwp", "0000"),
+            (
+                "shell:monkey -p app.release -c android.intent.category.LAUNCHER 1",
+                "Events injected: 1\n",
+            ),
+            ("shell:ps -A", "USER PID NAME\nu0 41 app.release\n"),
+            ("track-jdwp", "0000"),
+        ] {
+            session(&listener, cmd)
+                .await
+                .write_all(body.as_bytes())
+                .await?;
+        }
+        let _logs = session(&listener, "shell:logcat -T 1 --pid=41 -v threadtime").await;
+        for (cmd, body) in [
+            ("shell:ps -A", "USER PID NAME\nu0 41 app.release\n"),
+            ("track-jdwp", "0000"),
+            ("shell:logcat -d -t 400 --pid=41 -v threadtime -v epoch", ""),
+            ("shell:ps -A", "USER PID NAME\nu0 99 app.release\n"),
+            ("track-jdwp", "0000"),
+        ] {
+            session(&listener, cmd)
+                .await
+                .write_all(body.as_bytes())
+                .await?;
+        }
+        wait.await?;
+        Ok::<_, anyhow::Error>(())
+    });
+    let mut snap = WorkspaceSnapshot::default();
+    snap.summary.package_name = "app.release".into();
+    let (events, mut receive) = tokio::sync::broadcast::channel(8);
+    let c = ToolContext {
+        settings: Default::default(),
+        active: Some(Arc::new(WorkspaceState::new(Arc::from([]), snap))),
+        events,
+        cancel: CancellationToken::new(),
+        hooks: vec![],
+        extensions: Default::default(),
+    };
+    let engine = Arc::new(engine);
+    let attach = engine
+        .invoke_tool(
+            "dynamic.attach",
+            json!({"deviceId":"USB42","autoSpawn":true}),
+            &c,
+        )
+        .await?;
+    assert_eq!(attach["pid"], 41);
+    let monitor = megumin_dynamic::monitors::Monitor {
+        engine,
+        inspector: false,
+    };
+    for _ in 0..3 {
+        assert_eq!(
+            monitor
+                .invoke_tool(
+                    "sysmon.stream_logcat",
+                    json!({"sessionId":attach["sessionId"]}),
+                    &c
+                )
+                .await?,
+            json!([])
+        );
+    }
+    let quiet = receive.recv().await?;
+    assert_eq!(quiet.kind, "sysmon.logcat");
+    let event = receive.recv().await?;
+    assert_eq!(event.kind, "dynamic.session_ended");
+    assert_eq!(event.payload["currentPid"], 99);
+    stop.send(()).unwrap();
+    peer.await??;
+    Ok(())
+}

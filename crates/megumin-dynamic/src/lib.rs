@@ -185,6 +185,32 @@ fn event(ctx: &ToolContext, s: &DynamicSessionInfo, p: &ProbeTemplate, payload: 
         emit(&ctx.events, "dynamic.event", ev);
     }
 }
+async fn next_log_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<Option<String>> {
+    use tokio::io::AsyncReadExt;
+    const LIMIT: u64 = 64 * 1024;
+    let mut bytes = Vec::new();
+    let mut oversized = false;
+    loop {
+        bytes.clear();
+        let count = (&mut *reader)
+            .take(LIMIT)
+            .read_until(b'\n', &mut bytes)
+            .await?;
+        if count == 0 {
+            return Ok(None);
+        }
+        if bytes.ends_with(b"\n") || count < LIMIT as usize {
+            if !oversized {
+                return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
+            }
+            oversized = false;
+        } else {
+            oversized = true;
+        }
+    }
+}
 fn live_metadata(line: &str) -> Option<(&str, Value)> {
     let mut it = line.split_whitespace();
     let (_date, _time, pid, tid, _prio, tag) = (
@@ -262,7 +288,7 @@ impl HybridDynamicEngine {
             .lock()
             .get(id)
             .map(|s| s.info.clone())
-            .context("unknown or ended session")
+            .context("会话已结束，请重新选择当前应用并附加")
     }
 }
 #[async_trait]
@@ -294,14 +320,15 @@ impl DynamicProbeEngine for HybridDynamicEngine {
     }
     async fn attach(&self, req: &Value, ctx: &ToolContext) -> Result<DynamicSessionInfo> {
         let device = string_arg(req, "deviceId")?;
-        let name = string_arg(req, "packageName")?;
+        let workspace_name = ctx.active.as_ref().map(|w| w.snapshot.read().summary.package_name.clone());
+        let name = req["packageName"].as_str().or(workspace_name.as_deref()).context("请选择工作区 APK 或指定应用包名")?;
         let mode=req["mode"].as_str().unwrap_or("attach");
         ensure!(matches!(mode,"attach"|"spawn"),"未知进程模式");
         let replay=device==REPLAY;
         ensure!(valid_package(name),"无效包名");
         if !replay { ensure!(ctx.workspace()?.snapshot.read().summary.package_name==name,"目标进程与工作区 APK 不符"); }
         let mut list=self.list_processes(device).await?;
-        if mode=="spawn" && !replay && process_for(&list,name,None).is_none() {
+        if (mode=="spawn" || req["autoSpawn"] == true) && !replay && process_for(&list,name,None).is_none() {
             let launch=self.adb.shell(device,&format!("shell:monkey -p {name} -c android.intent.category.LAUNCHER 1")).await?;
             ensure!(launch.contains("Events injected: 1"),"应用未安装或无法启动：{launch}");
             for _ in 0..8 {
@@ -395,8 +422,9 @@ impl DynamicProbeEngine for HybridDynamicEngine {
             tokio::pin!(monitor);
             loop {
                 let observation = tokio::select! {_ = cancel.cancelled()=>break,_=&mut monitor=>break, v=async{
-                    if let Some(r)=reader.as_mut(){let mut line=String::new();use tokio::io::AsyncReadExt;
-                        let n=(&mut *r).take(64*1024).read_line(&mut line).await.ok()?;if n==0||n>=64*1024{return None;}Some(live_metadata(&line).map(|(k,p)|(k.to_owned(),p)))}
+                    if let Some(r)=reader.as_mut(){
+                        let line=next_log_line(r).await.ok()??;
+                        Some(live_metadata(&line).map(|(k,p)|(k.to_owned(),p)))}
                     else{sleep(Duration::from_millis(250)).await;let cats=["lifecycle","network","crypto","storage","trace"];let k=cats[seq%cats.len()];seq+=1;
                         let value=match k{"lifecycle"=>json!({"transition":"onResume"}),"network"=>json!({"host":"example.invalid","scheme":"https"}),"crypto"=>json!({"algorithm":"AES/GCM/NoPadding"}),"storage"=>json!({"operation":"read","kind":"preferences"}),_=>json!({"method":"render","durationMs":3})};
                         Some(Some((k.to_owned(),value)))}
@@ -416,6 +444,10 @@ impl DynamicProbeEngine for HybridDynamicEngine {
                 {
                     event(&ctx, &s, probe, payload.clone());
                 }
+            }
+            if !cancel.is_cancelled() {
+                emit(&ctx.events,"dynamic.session_ended",json!({"sessionId":sid,"deviceId":watched.device_id,"pid":watched.pid,
+                    "packageName":watched.package_name,"reason":"原进程退出或日志连接已断开，请重新附加到当前 PID"}));
             }
             cancel.cancel();
             members.lock().remove(&sid);
@@ -473,8 +505,8 @@ impl MeguminPlugin for HybridDynamicEngine {
                 "attach",
                 "Observe a running app",
                 true,
-                json!({"deviceId":s,"packageName":s,"mode":s,"engine":s}),
-                vec!["deviceId", "packageName"],
+                json!({"deviceId":s,"packageName":s,"mode":s,"engine":s,"autoSpawn":{"type":"boolean"}}),
+                vec!["deviceId"],
             ),
             (
                 "deploy_probe",
@@ -582,4 +614,15 @@ impl MeguminPlugin for HybridDynamicEngine {
             _ => bail!("unknown dynamic tool"),
         }
     }
+}
+
+#[tokio::test]
+async fn logcat_skips_overlong_records_and_keeps_lossy_text() {
+    let mut bytes = vec![b'x'; 90000];
+    bytes.extend_from_slice(b"\nvalid\xff\n");
+    let mut reader = BufReader::new(bytes.as_slice());
+    assert_eq!(
+        next_log_line(&mut reader).await.unwrap().unwrap(),
+        "valid�\n"
+    );
 }

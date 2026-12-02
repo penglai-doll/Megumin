@@ -6,6 +6,17 @@ use hyper::{
     server::conn::http1, service::service_fn, upgrade,
 };
 use hyper_rustls::HttpsConnector;
+use hyper_util::client::{
+    legacy::connect::proxy::Tunnel,
+    proxy::matcher::{Intercept, Matcher},
+};
+use std::{
+    pin::Pin,
+    task::{Context as TaskContext, Poll},
+    time::Duration,
+};
+use tower_service::Service;
+
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::{TokioExecutor, TokioIo},
@@ -26,17 +37,157 @@ use tokio_tungstenite::{
     Connector, WebSocketStream, client_async_tls_with_config,
     tungstenite::{client::IntoClientRequest, handshake::derive_accept_key, protocol::Role},
 };
+
+#[derive(Clone)]
+struct Route {
+    matcher: Arc<Matcher>,
+    listeners: [u16; 2],
+}
+fn loopback(host: &str) -> bool {
+    let h = host.trim_matches(['[', ']']).trim_end_matches('.');
+    h.eq_ignore_ascii_case("localhost")
+        || h.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+impl Route {
+    fn new(explicit: Option<&str>, listeners: [u16; 2]) -> Result<Self> {
+        let matcher = if let Some(value) = explicit {
+            let url = reqwest::Url::parse(value).context("上游代理地址无效")?;
+            ensure!(
+                url.scheme() == "http"
+                    && url.host().is_some()
+                    && url.path() == "/"
+                    && url.query().is_none()
+                    && url.fragment().is_none(),
+                "上游代理需要 HTTP 地址"
+            );
+            Matcher::builder().all(value).build()
+        } else {
+            Matcher::from_env()
+        };
+        Ok(Self {
+            matcher: Arc::new(matcher),
+            listeners,
+        })
+    }
+    fn via_proxy(&self, uri: &Uri) -> Result<Option<Intercept>> {
+        if uri.host().is_some_and(loopback) {
+            return Ok(None);
+        }
+        let proxy = self.matcher.intercept(uri);
+        if let Some(p) = &proxy {
+            let dst = p.uri();
+            ensure!(dst.scheme_str() == Some("http"), "仅支持 HTTP 上游代理");
+            ensure!(
+                !dst.host().is_some_and(loopback)
+                    || !self.listeners.contains(&dst.port_u16().unwrap_or(80)),
+                "上游代理指向当前抓包端口"
+            );
+        }
+        Ok(proxy)
+    }
+    async fn connect(&self, uri: Uri) -> Result<TcpStream> {
+        let host = uri.host().context("missing upstream host")?;
+        let port = uri
+            .port_u16()
+            .unwrap_or(if uri.scheme_str() == Some("http") {
+                80
+            } else {
+                443
+            });
+        let open = async {
+            if let Some(proxy) = self.via_proxy(&uri)? {
+                let dst = proxy.uri();
+                let mut tunnel = Tunnel::new(dst.clone(), HttpConnector::new());
+                if let Some(auth) = proxy.basic_auth() {
+                    tunnel = tunnel.with_auth(auth.clone());
+                }
+                let target = Uri::builder()
+                    .scheme("http")
+                    .authority(format!("{host}:{port}"))
+                    .path_and_query("/")
+                    .build()?;
+                return Ok(tunnel.call(target).await?.into_inner());
+            }
+            ensure!(
+                !loopback(host) || !self.listeners.contains(&port),
+                "目标指向当前抓包端口"
+            );
+            Ok(TcpStream::connect((host.trim_matches(['[', ']']), port)).await?)
+        };
+        tokio::time::timeout(Duration::from_secs(15), open)
+            .await
+            .context("连接上游超时")?
+    }
+}
+impl Service<Uri> for Route {
+    type Response = TokioIo<TcpStream>;
+    type Error = std::io::Error;
+    type Future = Pin<Box<dyn Future<Output = std::io::Result<Self::Response>> + Send>>;
+    fn poll_ready(&mut self, _: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let route = self.clone();
+        Box::pin(async move {
+            route
+                .connect(uri)
+                .await
+                .map(TokioIo::new)
+                .map_err(std::io::Error::other)
+        })
+    }
+}
+fn host_header(uri: &Uri) -> Result<&str> {
+    let authority = uri.authority().context("missing upstream authority")?;
+    Ok(match (uri.scheme_str(), authority.port_u16()) {
+        (Some("https"), Some(443)) | (Some("http"), Some(80)) => authority.host(),
+        _ => authority.as_str(),
+    })
+}
+
 struct Proxy {
     scope: HashSet<String>,
-    client: Client<HttpsConnector<HttpConnector>, Body>,
+    client: Client<HttpsConnector<Route>, Body>,
+    route: Route,
     tls: Arc<ClientConfig>,
     ca: Authority,
     leaves: RwLock<HashMap<String, Arc<ServerConfig>>>,
     capture: Capture,
     stop: CancellationToken,
 }
+impl Proxy {
+    async fn request(&self, mut out: Request<Body>) -> Result<Response<Incoming>> {
+        if out.uri().scheme_str() == Some("http")
+            && let Some(proxy) = self.route.via_proxy(out.uri())?
+        {
+            let dst = proxy.uri();
+            let io = TcpStream::connect((
+                dst.host()
+                    .context("上游代理缺少主机名")?
+                    .trim_matches(['[', ']']),
+                dst.port_u16().unwrap_or(80),
+            ))
+            .await?;
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(TokioIo::new(io)).await?;
+            if let Some(auth) = proxy.basic_auth() {
+                out.headers_mut()
+                    .insert(hyper::header::PROXY_AUTHORIZATION, auth.clone());
+            }
+            let stop = self.stop.clone();
+            tokio::spawn(async move {
+                tokio::select! {_=stop.cancelled()=>{},_=connection=>{}}
+            });
+            return Ok(sender.send_request(out).await?);
+        }
+        Ok(self.client.request(out).await?)
+    }
+}
 pub fn prepare(
     listener: TcpListener,
+    tunnels: TcpListener,
+    upstream: Option<&str>,
     ca: Authority,
     tls: ClientConfig,
     scope: &Value,
@@ -61,13 +212,18 @@ pub fn prepare(
             hosts.insert(name.trim_matches(['[', ']']).to_owned());
         }
     }
+    let route = Route::new(
+        upstream,
+        [listener.local_addr()?.port(), tunnels.local_addr()?.port()],
+    )?;
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
         .with_tls_config(tls.clone())
         .https_or_http()
         .enable_http1()
-        .build();
+        .wrap_connector(route.clone());
     let p = Arc::new(Proxy {
         scope: hosts,
+        route,
         client: Client::builder(TokioExecutor::new()).build(connector),
         tls: Arc::new(tls),
         ca,
@@ -77,7 +233,13 @@ pub fn prepare(
     });
     Ok(async move {
         loop {
-            tokio::select! {_=stop.cancelled()=>break,conn=listener.accept()=>{let Ok((io,_))=conn else{break};tokio::spawn(serve(io,p.clone(),None));}}
+            let (conn, transparent) = tokio::select! {
+                _ = stop.cancelled() => break,
+                conn = listener.accept() => (conn, false),
+                conn = tunnels.accept() => (conn, true),
+            };
+            let Ok((io, _)) = conn else { break };
+            tokio::spawn(serve(io, p.clone(), None, transparent));
         }
     })
 }
@@ -88,6 +250,7 @@ fn serve<I: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     io: I,
     p: Arc<Proxy>,
     tunnel: Option<Host>,
+    transparent: bool,
 ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
     Box::pin(async move {
         let stop = p.stop.clone();
@@ -95,7 +258,7 @@ fn serve<I: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             let p = p.clone();
             let tunnel = tunnel.clone();
             async move {
-                Ok::<_, Infallible>(match dispatch(p, req, tunnel).await {
+                Ok::<_, Infallible>(match dispatch(p, req, tunnel, transparent).await {
                     Ok(r) => r,
                     Err(e) => Response::builder()
                         .status(StatusCode::BAD_GATEWAY)
@@ -111,6 +274,7 @@ async fn dispatch(
     p: Arc<Proxy>,
     mut req: Request<Incoming>,
     tunnel: Option<Host>,
+    transparent: bool,
 ) -> Result<Response<Body>> {
     if req.method() == hyper::Method::CONNECT {
         ensure!(tunnel.is_none(), "nested CONNECT");
@@ -121,7 +285,7 @@ async fn dispatch(
             .clone();
         let up = upgrade::on(&mut req);
         let stop = p.stop.clone();
-        if authorized(&p.scope, dst.host()) {
+        if !transparent && authorized(&p.scope, dst.host()) {
             let cached = p.leaves.read().get(dst.host()).cloned();
             let cfg = match cached {
                 Some(v) => v,
@@ -148,16 +312,41 @@ async fn dispatch(
             let mut failed = p.capture.request(&req, &uri);
             tokio::spawn(async move {
                 let observe = async {
-                    let tcp = TokioIo::new(up.await?);
+                    let tcp = match up.await {
+                        Ok(io) => TokioIo::new(io),
+                        Err(e) => {
+                            failed.error(
+                                "https-tls-error",
+                                0,
+                                &format!("CONNECT 升级前连接关闭：{e}"),
+                            );
+                            p.capture.publish(failed);
+                            return Ok::<_, anyhow::Error>(());
+                        }
+                    };
                     match tokio::time::timeout(
                         std::time::Duration::from_secs(15),
                         TlsAcceptor::from(cfg).accept(tcp),
                     )
                     .await
                     {
-                        Ok(Ok(tls)) => serve(tls, p, Some(dst)).await,
-                        _ => {
-                            failed.tls_error();
+                        Ok(Ok(tls)) => serve(tls, p, Some(dst), false).await,
+                        result => {
+                            let note = match result {
+                                Err(_) => "TLS 握手等待客户端超时".to_owned(),
+                                Ok(Err(e)) if e.to_string().contains("UnknownCA") => {
+                                    format!("客户端不信任签发 CA：{e}")
+                                }
+                                Ok(Err(e)) => match e.kind() {
+                                    std::io::ErrorKind::UnexpectedEof
+                                    | std::io::ErrorKind::ConnectionReset => {
+                                        format!("客户端关闭 TLS 连接：{e}")
+                                    }
+                                    _ => format!("TLS 握手失败：{e}"),
+                                },
+                                Ok(Ok(_)) => unreachable!(),
+                            };
+                            failed.error("https-tls-error", 0, &note);
                             p.capture.publish(failed);
                         }
                     }
@@ -166,11 +355,23 @@ async fn dispatch(
                 tokio::select! {_=stop.cancelled()=>{},_=observe=>{}}
             });
         } else {
-            let mut remote = TcpStream::connect((
-                dst.host().trim_matches(['[', ']']),
-                dst.port_u16().unwrap_or(443),
-            ))
-            .await?;
+            let uri = Uri::builder()
+                .scheme("https")
+                .authority(dst.clone())
+                .path_and_query("/")
+                .build()?;
+            let mut flow = (transparent && authorized(&p.scope, dst.host()))
+                .then(|| p.capture.request(&req, &uri));
+            let remote = p.route.connect(uri).await;
+            if let Some(mut f) = flow.take() {
+                let (status, note) = match &remote {
+                    Ok(_) => (200, "TCP 隧道已建立，记录连接元数据".to_owned()),
+                    Err(e) => (502, format!("上游连接失败：{e:#}")),
+                };
+                f.error("tcp-tunnel", status, &note);
+                p.capture.publish(f);
+            }
+            let mut remote = remote?;
             tokio::spawn(async move {
                 if let Ok(io) = up.await {
                     let mut downstream = TokioIo::new(io);
@@ -200,7 +401,17 @@ async fn dispatch(
         .get("upgrade")
         .is_some_and(|h| h.as_bytes().eq_ignore_ascii_case(b"websocket"))
     {
-        return websocket(p, req, uri, observe).await;
+        let flow = observe.then(|| p.capture.request(&req, &uri));
+        let result = websocket(p.clone(), req, uri, observe).await;
+        if let (Err(e), Some(mut flow)) = (&result, flow) {
+            flow.error(
+                "websocket-upstream-error",
+                502,
+                &format!("WebSocket 上游失败：{e:#}"),
+            );
+            p.capture.publish(flow);
+        }
+        return result;
     }
     ensure!(
         matches!(uri.scheme_str(), Some("http" | "https")),
@@ -216,8 +427,25 @@ async fn dispatch(
     *out.uri_mut() = uri.clone();
     strip_hop(out.headers_mut());
     out.headers_mut()
-        .insert("host", uri.authority().unwrap().as_str().parse()?);
-    let (mut parts, b) = p.client.request(out).await?.into_parts();
+        .insert("host", host_header(&uri)?.parse()?);
+    let response = tokio::time::timeout(Duration::from_secs(60), p.request(out))
+        .await
+        .context("等待上游响应超时")
+        .and_then(|r| r);
+    let (mut parts, b) = match response {
+        Ok(response) => response.into_parts(),
+        Err(e) => {
+            if let Some(mut f) = flow {
+                f.error(
+                    &format!("{}-upstream-error", uri.scheme_str().unwrap_or("http")),
+                    502,
+                    &format!("上游请求失败：{e:#}"),
+                );
+                p.capture.publish(f);
+            }
+            return Err(e);
+        }
+    };
     strip_hop(&mut parts.headers);
     let body = if let Some(mut f) = flow.take() {
         let body = f.response(parts.status, &parts.headers, b);
@@ -288,16 +516,18 @@ async fn websocket(
             upstream.headers_mut().append(k, v.clone());
         }
     }
-    let io = TcpStream::connect((
-        authority.host().trim_matches(['[', ']']),
-        authority
-            .port_u16()
-            .unwrap_or(if secure { 443 } else { 80 }),
-    ))
-    .await?;
-    let (mut remote, res) =
-        client_async_tls_with_config(upstream, io, None, Some(Connector::Rustls(p.tls.clone())))
-            .await?;
+    let route = Uri::builder()
+        .scheme(if secure { "https" } else { "http" })
+        .authority(authority.clone())
+        .path_and_query("/")
+        .build()?;
+    let io = p.route.connect(route).await?;
+    let (mut remote, res) = tokio::time::timeout(
+        Duration::from_secs(15),
+        client_async_tls_with_config(upstream, io, None, Some(Connector::Rustls(p.tls.clone()))),
+    )
+    .await
+    .context("WebSocket 上游握手超时")??;
     let mut response = Response::builder()
         .status(101)
         .header("upgrade", "websocket")
@@ -340,4 +570,17 @@ fn host_scope_defaults_to_all_and_explicit_hosts_match_exactly() {
     assert!(authorized(&scope, "App.Example"));
     assert!(!authorized(&scope, "unlisted.example"));
     assert!(!authorized(&scope, "localhost"));
+}
+
+#[test]
+fn normalizes_default_host_ports_and_preserves_ipv6_brackets() {
+    for (url, host) in [
+        ("https://a.test:443/", "a.test"),
+        ("http://a.test:80/", "a.test"),
+        ("https://a.test:80/", "a.test:80"),
+        ("http://[::1]:80/", "[::1]"),
+        ("https://[::1]:9443/", "[::1]:9443"),
+    ] {
+        assert_eq!(host_header(&url.parse().unwrap()).unwrap(), host);
+    }
 }

@@ -64,6 +64,7 @@ import { OnboardingWizard } from './components/OnboardingWizard';
 import {term} from './i18n/terms';
 import { SettingsModal } from './components/SettingsModal';
 import { SplitPane } from './components/SplitPane';
+import { ContextMenuProvider } from './components/ContextMenu';
 import { motion } from 'motion/react';
 export function App() {
   const client=useMemo(()=>new MeguminClient(),[]);
@@ -74,6 +75,7 @@ function Workbench() {
   const [rerunWizard, setRerunWizard] = useState(false);
   const [settingsOpen,setSettingsOpen]=useState(false);
   const [searchRequest,setSearchRequest]=useState(0);
+  const [searchSeed,setSearchSeed]=useState('');
   const [traceDraft,setTraceDraft]=useState<Record<string,unknown>|null>(null);
   const classRequest=React.useRef(0);
   const [notice,setNotice]=useState('');
@@ -93,7 +95,7 @@ function Workbench() {
   const [health, setHealth] = useState<EngineHealth>({
     status: 'ok',
     engine: 'megumin-preview-demo',
-    version: '0.1.0',
+    version: '0.1.1',
     activeWorkspaceId: DEMO_WORKSPACE.id,
     mcpEndpoint: 'http://127.0.0.1:7331/mcp',
     loadedPlugins: DEMO_PLUGINS.length,
@@ -225,6 +227,24 @@ function Workbench() {
         const history = [event, ...(eventHistory.current.get(sample) ?? [])].slice(0, 200);
         eventHistory.current.set(sample, history);
         if (sample === activeWorkspace.current) setDynamicEvents(history);
+      } else if (evt.type === 'dynamic.session_ended' && evt.payload) {
+        const ended = evt.payload as {
+          sessionId?: string;
+          packageName?: string;
+          pid?: number;
+          reason?: string;
+        };
+        setDynamicSession((cur) => {
+          if (cur && ended.sessionId && cur.sessionId === ended.sessionId) {
+            setNotice(
+              `动态会话已结束 · ${ended.packageName || cur.packageName} (PID ${ended.pid ?? cur.pid})${
+                ended.reason ? `：${ended.reason}` : '，应用重启后可点击“附加进程”重新接入'
+              }`
+            );
+            return null;
+          }
+          return cur;
+        });
       } else if (evt.type === 'explosion.stage' && evt.payload) {
         const p = evt.payload as { workspaceId: string; stages?: ExplosionReport['stages']; manaRemaining?: number };
         if (p.workspaceId !== activeWorkspace.current) return;
@@ -237,7 +257,8 @@ function Workbench() {
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if(document.querySelector('.onboard[open]'))return;
-      if((e.ctrlKey||e.metaKey)&&e.shiftKey&&e.key.toLowerCase()==='f'){if(document.querySelector('dialog[open]'))return;e.preventDefault();setActiveView('static');setSearchRequest(n=>n+1);return;}
+      if((e.ctrlKey||e.metaKey)&&e.shiftKey&&e.key.toLowerCase()==='f'){if(document.querySelector('dialog[open]'))return;e.preventDefault();setSearchSeed('');setActiveView('static');setSearchRequest(n=>n+1);return;}
+      if((e.ctrlKey||e.metaKey)&&!e.shiftKey&&e.key.toLowerCase()==='o'){if(document.querySelector('dialog[open]'))return;e.preventDefault();setUploadOpen(true);return;}
       if ((e.ctrlKey||e.metaKey)&&e.key===',') {e.preventDefault();setSettingsOpen(true);return;}
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         if (document.querySelector('dialog[open]')) return;
@@ -396,7 +417,43 @@ function Workbench() {
     { id: 'mcp', label: 'Familiar Gate AI/MCP', short: 'AI / MCP', icon: PlugZap },
   ];
 
+  const openGlobalSearch = useCallback((initialQuery?: string) => {
+    setSearchSeed(initialQuery || '');
+    setActiveView('static');
+    setSearchRequest((n) => n + 1);
+  }, []);
+
+  const contextMenuActions = useMemo(
+    () => ({
+      activeView,
+      setActiveView,
+      openApk: () => setUploadOpen(true),
+      openPalette: () => setPaletteOpen(true),
+      openGlobalSearch,
+      openSettings: () => setSettingsOpen(true),
+      toggleAiDrawer: () => setAiDrawerOpen((v) => !v),
+      aiDrawerOpen,
+      triggerExplosion: () => void handleCastExplosion(),
+      canExplode: Boolean(workspace.id) && !explosionCasting,
+      askAi: (prompt: string) => void handleSendAi(prompt),
+      refreshEngine: () => void bootstrap(),
+      isLive,
+    }),
+    [
+      activeView,
+      openGlobalSearch,
+      aiDrawerOpen,
+      handleCastExplosion,
+      workspace.id,
+      explosionCasting,
+      handleSendAi,
+      bootstrap,
+      isLive,
+    ]
+  );
+
   return (
+    <ContextMenuProvider actions={contextMenuActions}>
     <div className="app-frame flex flex-col bg-[color:var(--surface-low,#050508)] text-[#f5f2fa] overflow-hidden select-none">
       {/* Top Luxury Obsidian Desktop Titlebar (Tauri v2 Ready) */}
       <Titlebar onError={setNotice}
@@ -543,12 +600,13 @@ function Workbench() {
                 setStaticSubTab(sub);
                 setActiveView('static');
               }}
+              onOpenDynamic={() => setActiveView('dynamic')}
             />
           )}
 
           {activeView === 'dossier' && <DossierView key={workspace.id} workspace={workspace} jump={handleJumpToClass} />}
           {activeView === 'static' && (
-            <StaticCodexView key={workspace.id} searchRequest={searchRequest} onProbe={v=>{setTraceDraft(v);setActiveView("dynamic")}}
+            <StaticCodexView key={workspace.id} searchRequest={searchRequest} searchSeed={searchSeed} onProbe={v=>{setTraceDraft(v);setActiveView("dynamic")}}
               workspace={workspace}
               activeSubTab={staticSubTab}
               onChangeSubTab={setStaticSubTab}
@@ -681,6 +739,7 @@ function Workbench() {
         onOpenPath={handleOpenApkPath}
       />
     </div>
+    </ContextMenuProvider>
   );
 }
 

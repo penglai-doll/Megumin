@@ -198,6 +198,11 @@ async fn abandoned_tls_handshake_publishes_connect() -> Result<()> {
     assert_eq!(flow["protocol"], "https-tls-error");
     assert_eq!(flow["status"], 0);
     assert_eq!(flow["host"], "demo.example");
+    assert!(
+        flow["note"]
+            .as_str()
+            .is_some_and(|s| s.contains("关闭") || s.contains("eof"))
+    );
     p.stop().await?;
     Ok(())
 }
@@ -223,5 +228,163 @@ async fn closing_workspace_stops_its_proxy() -> Result<()> {
     })
     .await?;
     assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_device_journal_and_disconnect_do_not_wedge_capture() -> Result<()> {
+    let cfg = tempfile::tempdir()?;
+    let mut p = Traffic::new(cfg.path().into(), Default::default());
+    let socket = TcpListener::bind(("127.0.0.1", 0)).await?;
+    p.adb.address = socket.local_addr()?;
+    drop(socket);
+    let b = ProxyBinding {
+        device: "vanished".into(),
+        port: 8960,
+        previous: "null".into(),
+        owned_reverse: true,
+    };
+    let journal = cfg.path().join("proxy-restore.json");
+    std::fs::write(&journal, serde_json::to_vec(&b)?)?;
+    let ctx = MeguminKernel::default().context();
+    let r = p
+        .start(
+            &json!({"port":0,"autoConfigureAdbProxy":true,"deviceId":"sim-pixel-9-pro"}),
+            &ctx,
+        )
+        .await?;
+    assert_eq!(r["adbProxyConfigured"], false);
+    assert!(r["restoreWarning"].as_str().unwrap().contains("vanished"));
+    assert!(!journal.exists());
+    std::fs::write(&journal, serde_json::to_vec(&b)?)?;
+    p.run.lock().await.as_mut().unwrap().binding = Some(b);
+    let stopped = p.stop().await?;
+    assert_eq!(stopped["active"], false);
+    assert!(stopped["restoreWarning"].is_string());
+    let result = p
+        .start(&json!({"port":0,"autoConfigureAdbProxy":true}), &ctx)
+        .await?;
+    assert!(result["warning"].is_string());
+    assert_eq!(r["tunnelPort"], result["tunnelPort"]);
+    assert_eq!(
+        p.invoke_tool(
+            "traffic.stop_proxy",
+            json!({"captureId":r["captureId"]}),
+            &ctx
+        )
+        .await?["active"],
+        true
+    );
+    p.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn upstream_failures_and_tcp_tunnels_are_observable() -> Result<()> {
+    let cfg = tempfile::tempdir()?;
+    let ctx = MeguminKernel::default().context();
+    let p = Traffic::new(cfg.path().into(), Default::default());
+    let upstream = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let addr = upstream.local_addr()?;
+    let server = tokio::spawn(async move {
+        let (mut s, _) = upstream.accept().await?;
+        let mut head = vec![];
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(s.read_u8().await?);
+        }
+        assert!(head.starts_with(b"GET http://offline.invalid/a HTTP/1.1\r\n"));
+        s.shutdown().await?;
+        Ok::<_, anyhow::Error>(())
+    });
+    let run = p
+        .start(
+            &json!({"port":0,"upstreamProxy":format!("http://{addr}")}),
+            &ctx,
+        )
+        .await?;
+    let mut client =
+        TcpStream::connect(("127.0.0.1", run["port"].as_u64().unwrap() as u16)).await?;
+    client.write_all(b"GET http://offline.invalid/a HTTP/1.1\r\nHost: offline.invalid\r\nConnection: close\r\n\r\n").await?;
+    let mut reply = String::new();
+    client.read_to_string(&mut reply).await?;
+    assert!(reply.starts_with("HTTP/1.1 502"));
+    server.await??;
+    let rows = p.invoke_tool("traffic.list_flows", json!({}), &ctx).await?;
+    assert_eq!(rows[0]["protocol"], "http-upstream-error");
+    assert_eq!(rows[0]["status"], 502);
+    assert!(rows[0]["note"].as_str().unwrap().contains("上游"));
+    let echo = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let addr = echo.local_addr()?;
+    let mut raw =
+        TcpStream::connect(("127.0.0.1", run["tunnelPort"].as_u64().unwrap() as u16)).await?;
+    raw.write_all(format!("CONNECT {addr} HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes())
+        .await?;
+    let (mut origin, _) = echo.accept().await?;
+    let mut header = vec![];
+    while !header.ends_with(b"\r\n\r\n") {
+        header.push(raw.read_u8().await?);
+    }
+    assert!(header.starts_with(b"HTTP/1.1 200"));
+    raw.write_all(b"opaque").await?;
+    let mut bytes = [0; 6];
+    origin.read_exact(&mut bytes).await?;
+    assert_eq!(&bytes, b"opaque");
+    let rows = p.invoke_tool("traffic.list_flows", json!({}), &ctx).await?;
+    assert_eq!(rows[0]["protocol"], "tcp-tunnel");
+    p.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn https_upstream_proxy_rejection_is_recorded() -> Result<()> {
+    let cfg = tempfile::tempdir()?;
+    let ctx = MeguminKernel::default().context();
+    let p = Traffic::new(cfg.path().into(), Default::default());
+    let proxy = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let addr = proxy.local_addr()?;
+    let peer = tokio::spawn(async move {
+        let (mut s, _) = proxy.accept().await?;
+        let mut head = vec![];
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(s.read_u8().await?);
+        }
+        ensure!(
+            head.starts_with(b"CONNECT denied.invalid:443 HTTP/1.1\r\n"),
+            "invalid upstream tunnel"
+        );
+        s.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+            .await?;
+        Ok::<_, anyhow::Error>(())
+    });
+    let run = p
+        .start(
+            &json!({"port":0,"upstreamProxy":format!("http://{addr}")}),
+            &ctx,
+        )
+        .await?;
+    let pem = Authority::load(cfg.path())?.pem;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .proxy(reqwest::Proxy::all(format!(
+            "http://127.0.0.1:{}",
+            run["port"]
+        ))?)
+        .add_root_certificate(reqwest::Certificate::from_pem(pem.as_bytes())?)
+        .timeout(Duration::from_secs(8))
+        .build()?;
+    assert_eq!(
+        client
+            .get("https://denied.invalid/path")
+            .send()
+            .await?
+            .status(),
+        502
+    );
+    peer.await??;
+    let rows = p.invoke_tool("traffic.list_flows", json!({}), &ctx).await?;
+    assert_eq!(rows[0]["status"], 502);
+    assert_eq!(rows[0]["protocol"], "https-upstream-error");
+    assert!(!rows[0]["note"].as_str().unwrap().is_empty());
+    p.stop().await?;
     Ok(())
 }
