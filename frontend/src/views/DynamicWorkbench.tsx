@@ -10,19 +10,28 @@ import {
   type ReactNode,
 } from 'react';
 import {
-  AlertTriangle,
+  Activity,
   ArrowUpRight,
+  Boxes,
   Check,
   CheckCircle2,
+  Code2,
   Copy,
+  Database,
   Download,
+  FileText,
   Filter,
+  Home,
+  LayoutGrid,
+  Library,
   Link2,
+  MoreHorizontal,
   Network,
   PanelLeft,
   Play,
   Radio,
   RefreshCw,
+  RotateCcw,
   RotateCw,
   Search,
   ShieldCheck,
@@ -30,6 +39,7 @@ import {
   Square,
   SquareTerminal,
   Stethoscope,
+  Timer,
   Wrench,
   X,
   Zap,
@@ -161,15 +171,19 @@ export function DynamicWorkbench(p: Props) {
   const { client, settings, load } = usePrefs();
   const ctxMenu = useContextMenu();
   const [pkg, choose] = useState(p.pkg);
-  const [couple, synergy] = useState(false);
-  const [configure, auto] = useState(true);
   const [coSession, setCo] = useState('');
   const [hosts, setHosts] = useState('');
   const [upstreamProxy, setUpstreamProxy] = useState('');
   const [showHostConfig, setShowHostConfig] = useState(false);
+  const [showFilters, setShowFilters] = useState(false);
+  const [showTrafficMore, setShowTrafficMore] = useState(false);
+  const [showNavMore, setShowNavMore] = useState(false);
+  const [activeNav, setActiveNav] = useState<PanelKind>(p.draft ? 'probe' : 'hub');
   const [showHostTree, setShowHostTree] = useState(true);
   const [showAllWorkspaces, setShowAllWorkspaces] = useState(false);
   const [showDoctor, setShowDoctor] = useState(false);
+  const trafficMoreRef = useRef<HTMLDivElement>(null);
+  const navMoreRef = useRef<HTMLDivElement>(null);
   const [diagnosis, setDiagnosis] = useState<TrafficDiagnosis | null>(null);
   const [port, setPort] = useState<number | null>(null);
   const [tunnelPort, setTunnelPort] = useState<number | null>(null);
@@ -218,6 +232,31 @@ export function DynamicWorkbench(p: Props) {
       window.removeEventListener('blur', onBlur);
     };
   }, [setupResult]);
+
+  // Close top/traffic dropdown menus on click outside or Escape
+  useEffect(() => {
+    if (!showTrafficMore && !showNavMore) return;
+    const onDown = (e: PointerEvent) => {
+      if (showTrafficMore && trafficMoreRef.current && !trafficMoreRef.current.contains(e.target as Node)) {
+        setShowTrafficMore(false);
+      }
+      if (showNavMore && navMoreRef.current && !navMoreRef.current.contains(e.target as Node)) {
+        setShowNavMore(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowTrafficMore(false);
+        setShowNavMore(false);
+      }
+    };
+    document.addEventListener('pointerdown', onDown, true);
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      document.removeEventListener('pointerdown', onDown, true);
+      window.removeEventListener('keydown', onKey, true);
+    };
+  }, [showTrafficMore, showNavMore]);
 
   useEffect(() => {
     setLocalDraft(p.draft);
@@ -354,7 +393,7 @@ export function DynamicWorkbench(p: Props) {
             void snapshot().catch((err) =>
               notice(err instanceof Error ? err.message : String(err))
             );
-          }, 100);
+          }, 350);
       }
     });
     return () => {
@@ -399,14 +438,14 @@ export function DynamicWorkbench(p: Props) {
     }
     if (!p.selectedDevice) throw Error('请先选择已连接的 Android 设备');
     if (!pkg) throw Error('请先输入目标应用包名');
-    if (couple) {
+    if (port) {
       const r = await invoke<{ session: DynamicSessionInfo }>(
         'synergy.attach_with_traffic',
         {
           deviceId: p.selectedDevice,
           packageName: pkg,
           testHosts: hosts.split(/[,\s]+/).filter(Boolean),
-          autoConfigureAdbProxy: configure,
+          autoConfigureAdbProxy: true,
         }
       );
       p.setSession(r.session);
@@ -445,7 +484,7 @@ export function DynamicWorkbench(p: Props) {
         port: settings.runtime.proxyPort,
         deviceId: realDevice,
         testHosts: hosts.split(/[,\s]+/).filter(Boolean),
-        autoConfigureAdbProxy: configure && Boolean(realDevice),
+        autoConfigureAdbProxy: Boolean(realDevice),
         upstreamProxy: upstreamProxy.trim() || undefined,
         sessionId: p.session?.sessionId || '',
       });
@@ -453,7 +492,7 @@ export function DynamicWorkbench(p: Props) {
         setStatusBanner(res.warning);
       } else if (res?.adbProxyConfigured) {
         setStatusBanner(
-          `代理已启动 (127.0.0.1:${res.port}) 并已自动配置设备代理；如目标应用已在运行，建议重启应用以使新代理生效。`
+          `抓包已开启 (127.0.0.1:${res.port}) 并已自动配置设备代理；如应用已在运行，可点左侧“重启”使其立即走代理。`
         );
       }
     }
@@ -640,14 +679,7 @@ export function DynamicWorkbench(p: Props) {
             }
             onStartProxy={() => void run(setProxy)}
             onSetupEnv={() => void run(runSetupSandbox)}
-            open={(k) =>
-              dock.current?.open(
-                k,
-                k === 'source'
-                  ? source?.className || p.workspace.classes[0]?.className
-                  : undefined
-              )
-            }
+            open={(k) => openNav(k)}
           />
         );
       case 'terminal':
@@ -721,6 +753,7 @@ export function DynamicWorkbench(p: Props) {
             device={p.selectedDevice}
             pkg={pkg}
             draft={localDraft}
+            eventCount={p.events.length}
             onQuickAttach={quickAttach}
             onSessionUpdate={(info) => p.setSession(info)}
           >
@@ -750,8 +783,8 @@ export function DynamicWorkbench(p: Props) {
             select={selectHost}
             showSidebar={showHostTree}
           >
-            {/* Traffic Primary Action Bar */}
-            <div className="d-bar">
+            {/* Traffic Primary Action Bar (Clean 1-Row) */}
+            <div className="d-bar" style={{ gap: 6 }}>
               <button
                 type="button"
                 className="ui-btn sm icon-only"
@@ -772,60 +805,63 @@ export function DynamicWorkbench(p: Props) {
                 {port ? '停止抓包' : '开启抓包'}
               </button>
 
-              {port ? (
-                <span className="ui-badge ok">
-                  ● 127.0.0.1:{port}
-                  {tunnelPort ? ` · 隧道:${tunnelPort}` : ''}
-                </span>
-              ) : (
-                <span className="ui-badge">代理未启动 (:{settings.runtime.proxyPort})</span>
-              )}
-
               <button
                 type="button"
-                className="ui-btn sm"
+                className={`ui-btn sm ${diagnosis?.issues?.length ? '' : 'ghost'}`}
                 aria-pressed={showDoctor}
+                title="点击查看实时抓包链路诊断"
                 onClick={() => {
                   setShowDoctor((v) => !v);
                   void runDiagnosis();
                 }}
-                title="实时诊断抓包链路：代理监听、ADB 端口转发、设备代理与 CA 证书状态"
+                style={{ padding: '3px 8px' }}
               >
-                <Stethoscope size={12} />
-                抓包诊断
+                <span className={`ui-badge ${port ? 'ok' : ''}`} style={{ pointerEvents: 'none' }}>
+                  {port
+                    ? `● :${port}${tunnelPort ? ' · SNI' : ''}`
+                    : '未开启'}
+                </span>
                 {diagnosis?.issues?.length ? (
-                  <span className="ui-badge warn" style={{ marginLeft: 3 }}>
-                    {diagnosis.issues.length}
-                  </span>
+                  <span className="ui-badge warn">{diagnosis.issues.length} 项提醒</span>
                 ) : null}
               </button>
 
-              <button
-                type="button"
-                className="ui-btn sm"
-                aria-pressed={showAllWorkspaces}
-                onClick={() => setShowAllWorkspaces((v) => !v)}
-                title="包含打开当前 APK 之前或跨标签页采集的全部代理请求"
-              >
-                全部流量
-              </button>
+              <label className="ui-search-wrap" style={{ flex: 1, minWidth: 140, height: 26 }}>
+                <Search size={12} />
+                <input
+                  aria-label="筛选主机或路径"
+                  placeholder="搜索 URL / 域名 / 路径…"
+                  value={query}
+                  onChange={(e) => filter(e.target.value)}
+                />
+                {query && (
+                  <button
+                    type="button"
+                    className="ui-btn sm ghost icon-only"
+                    style={{ width: 18, height: 18, minWidth: 18, minHeight: 18, padding: 0 }}
+                    onClick={() => filter('')}
+                  >
+                    <X size={11} />
+                  </button>
+                )}
+              </label>
 
               <button
                 type="button"
                 className="ui-btn sm"
-                aria-pressed={showHostConfig}
-                onClick={() => setShowHostConfig((v) => !v)}
-                title="设置域名过滤白名单与上游宿主机代理"
+                aria-pressed={showFilters || Boolean(filters.method || filters.status || filters.mime)}
+                title="按请求方法、状态码或文件类型筛选"
+                onClick={() => setShowFilters((v) => !v)}
               >
-                <Filter size={12} /> 代理配置
+                <Filter size={12} /> 筛选
               </button>
 
-              <div style={{ marginLeft: 'auto', display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+              {p.selectedDevice && !p.selectedDevice.startsWith('sim-') && (
                 <button
                   type="button"
-                  className="ui-btn sm primary"
-                  disabled={busy || !p.selectedDevice || p.selectedDevice.startsWith('sim-')}
-                  title="自动将抓包 CA 安装为系统级证书（非 Root 设备自动回退用户导入）"
+                  className={`ui-btn sm ${diagnosis?.caSystemTrusted ? 'success' : 'primary'}`}
+                  disabled={busy}
+                  title="自动将抓包 CA 安装为系统级证书（HTTPS 明文抓包立即生效）"
                   onClick={() =>
                     void run(async () => {
                       const r = await invoke<{ message?: string; copied?: string; installedSystem?: boolean }>(
@@ -844,47 +880,94 @@ export function DynamicWorkbench(p: Props) {
                     })
                   }
                 >
-                  <ShieldCheck size={12} /> 安装系统 CA
+                  <ShieldCheck size={12} />
+                  {diagnosis?.caSystemTrusted ? '✓ 系统 CA' : '安装系统 CA'}
                 </button>
+              )}
+
+              <div className="dock-menu-anchor" ref={trafficMoreRef}>
                 <button
                   type="button"
-                  className="ui-btn sm"
-                  disabled={busy}
-                  onClick={() =>
-                    void run(async () => {
-                      const v = await invoke<{ pem: string }>('traffic.export_ca');
-                      await exportArtifact(
-                        'megumin-test-ca.pem',
-                        v.pem,
-                        'application/x-pem-file'
-                      );
-                    })
-                  }
+                  className="ui-btn sm icon-only"
+                  aria-expanded={showTrafficMore}
+                  title="更多抓包操作与配置"
+                  onClick={() => setShowTrafficMore((v) => !v)}
                 >
-                  <Download size={12} /> 导出 CA
+                  <MoreHorizontal size={14} />
                 </button>
-                <button
-                  type="button"
-                  className="ui-btn sm"
-                  disabled={busy || flows.length === 0}
-                  onClick={() =>
-                    void run(async () =>
-                      exportArtifact(
-                        'megumin.har',
-                        JSON.stringify(
-                          await invoke(
-                            'traffic.export_har',
-                            showAllWorkspaces ? { allWorkspaces: true } : {}
-                          ),
-                          null,
-                          2
-                        )
-                      )
-                    )
-                  }
-                >
-                  <Download size={12} /> 导出 HAR
-                </button>
+                {showTrafficMore && (
+                  <div className="dock-menu align-right" style={{ minWidth: 195 }}>
+                    <button
+                      type="button"
+                      disabled={busy || flows.length === 0}
+                      onClick={() => {
+                        setShowTrafficMore(false);
+                        void run(async () =>
+                          exportArtifact(
+                            'megumin.har',
+                            JSON.stringify(
+                              await invoke(
+                                'traffic.export_har',
+                                showAllWorkspaces ? { allWorkspaces: true } : {}
+                              ),
+                              null,
+                              2
+                            )
+                          )
+                        );
+                      }}
+                    >
+                      <Download size={13} /> 导出 HAR 报文
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        setShowTrafficMore(false);
+                        void run(async () => {
+                          const v = await invoke<{ pem: string }>('traffic.export_ca');
+                          await exportArtifact(
+                            'megumin-test-ca.pem',
+                            v.pem,
+                            'application/x-pem-file'
+                          );
+                        });
+                      }}
+                    >
+                      <Download size={13} /> 导出 CA 证书 (.pem)
+                    </button>
+                    <hr />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowAllWorkspaces((v) => !v);
+                        setShowTrafficMore(false);
+                      }}
+                    >
+                      {showAllWorkspaces ? <Check size={13} /> : <span style={{ width: 13 }} />}
+                      显示全部工作区流量
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowHostConfig((v) => !v);
+                        setShowTrafficMore(false);
+                      }}
+                    >
+                      <Filter size={13} /> 域名过滤与上游代理
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowDoctor((v) => !v);
+                        setShowTrafficMore(false);
+                        void runDiagnosis();
+                      }}
+                    >
+                      <Stethoscope size={13} /> 实时链路诊断
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
 
@@ -901,6 +984,41 @@ export function DynamicWorkbench(p: Props) {
                 </button>
               </div>
             )}
+
+            {/* Slim CA prompt ONLY when proxy is active & system CA is missing */}
+            {port &&
+              diagnosis?.caSystemTrusted === false &&
+              p.selectedDevice &&
+              !p.selectedDevice.startsWith('sim-') && (
+                <div
+                  className="ui-alert"
+                  style={{
+                    margin: '6px 10px 0',
+                    borderColor: 'var(--warn-border)',
+                    background: 'var(--warn-bg)',
+                    color: 'var(--warn)',
+                  }}
+                >
+                  <span>未检测到系统级 CA 证书，HTTPS 流量可能无法明文解密。</span>
+                  <button
+                    type="button"
+                    className="ui-btn sm primary"
+                    disabled={busy}
+                    onClick={() =>
+                      void run(async () => {
+                        const r = await invoke<{ message?: string; installedSystem?: boolean }>(
+                          'traffic.install_ca_device',
+                          { deviceId: p.selectedDevice }
+                        );
+                        setStatusBanner(r.message || '系统级 CA 证书已安装就绪。');
+                        await runDiagnosis();
+                      })
+                    }
+                  >
+                    <ShieldCheck size={12} /> 一键安装系统 CA
+                  </button>
+                </div>
+              )}
 
             {showHostConfig && (
               <div className="d-bar-sub" style={{ flexWrap: 'wrap', gap: 8 }}>
@@ -927,220 +1045,158 @@ export function DynamicWorkbench(p: Props) {
               </div>
             )}
 
-            {/* Live Traffic Diagnostics Strip & Panel */}
-            {diagnosis && (
-              <>
-                <div className="doctor-strip">
+            {/* Collapsible Filter Strip (Only shown when opened or active) */}
+            {(showFilters || filters.method || filters.status || filters.mime) && (
+              <div className="d-bar-sub" style={{ gap: 6, flexWrap: 'wrap' }}>
+                <select
+                  className="ui-select"
+                  style={{ height: 25 }}
+                  aria-label="请求方法"
+                  value={filters.method}
+                  onChange={(e) =>
+                    setFilters({ ...filters, method: e.target.value })
+                  }
+                >
+                  <option value="">全部方法</option>
+                  {['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD'].map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  className="ui-select"
+                  style={{ height: 25 }}
+                  aria-label="状态码"
+                  value={filters.status}
+                  onChange={(e) =>
+                    setFilters({ ...filters, status: e.target.value })
+                  }
+                >
+                  <option value="">全部状态</option>
+                  <option value="2xx">2xx 成功</option>
+                  <option value="3xx">3xx 重定向</option>
+                  <option value="4xx">4xx 客户端错</option>
+                  <option value="5xx">5xx 服务端错</option>
+                </select>
+
+                <div className="seg-tabs compact">
+                  {(
+                    [
+                      ['', '全部'],
+                      ['json', 'JSON'],
+                      ['html', 'HTML'],
+                      ['javascript', 'JS'],
+                      ['image', '图片'],
+                    ] as const
+                  ).map(([val, label]) => (
+                    <button
+                      type="button"
+                      key={label}
+                      aria-pressed={filters.mime === val}
+                      onClick={() => setFilters({ ...filters, mime: val })}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                {(filters.method || filters.status || filters.mime) && (
+                  <button
+                    type="button"
+                    className="ui-btn sm ghost"
+                    onClick={() => setFilters({ method: '', status: '', mime: '' })}
+                  >
+                    重置筛选
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* Collapsible Diagnostics Drawer */}
+            {showDoctor && diagnosis && (
+              <div className="doctor-panel">
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <Stethoscope size={13} style={{ color: 'var(--accent)' }} />
+                    实时抓包诊断
+                  </strong>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    {p.selectedDevice && !p.selectedDevice.startsWith('sim-') && pkg && (
+                      <button
+                        type="button"
+                        className="ui-btn sm"
+                        disabled={busy}
+                        onClick={() =>
+                          void run(async () => {
+                            await invoke('emulator.app_action', {
+                              deviceId: p.selectedDevice,
+                              action: 'restart',
+                              packageName: pkg,
+                            });
+                            setStatusBanner(`已重启 ${pkg} 以重新读取设备代理配置`);
+                          })
+                        }
+                      >
+                        <RefreshCw size={11} /> 重启目标应用
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="ui-btn sm"
+                      onClick={() => void runDiagnosis()}
+                    >
+                      <RefreshCw size={11} /> 重新检测
+                    </button>
+                    <button
+                      type="button"
+                      className="ui-btn sm ghost icon-only"
+                      onClick={() => setShowDoctor(false)}
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                   <span className={`doctor-pill ${diagnosis.proxyActive ? 'ok' : 'warn'}`}>
-                    {diagnosis.proxyActive
-                      ? `代理 :${diagnosis.proxyPort}`
-                      : '代理未开启'}
+                    {diagnosis.proxyActive ? `代理 :${diagnosis.proxyPort}` : '代理未开启'}
                   </span>
-                  {diagnosis.adbReverseActive !== null && diagnosis.adbReverseActive !== undefined && (
+                  {diagnosis.adbReverseActive != null && (
                     <span className={`doctor-pill ${diagnosis.adbReverseActive ? 'ok' : 'warn'}`}>
                       {diagnosis.adbReverseActive ? 'ADB 反向转发 ✓' : 'ADB 反向转发未建立'}
                     </span>
                   )}
-                  {diagnosis.deviceHttpProxy !== null && diagnosis.deviceHttpProxy !== undefined && (
-                    <span
-                      className={`doctor-pill ${
-                        diagnosis.deviceHttpProxy && diagnosis.deviceHttpProxy !== ':0' && diagnosis.deviceHttpProxy !== 'null'
-                          ? 'ok'
-                          : 'warn'
-                      }`}
-                    >
+                  {diagnosis.deviceHttpProxy != null && (
+                    <span className={`doctor-pill ${diagnosis.deviceHttpProxy && diagnosis.deviceHttpProxy !== ':0' && diagnosis.deviceHttpProxy !== 'null' ? 'ok' : 'warn'}`}>
                       设备代理: {diagnosis.deviceHttpProxy || '未设置'}
                     </span>
                   )}
-                  {(diagnosis.caSystemTrusted !== null && diagnosis.caSystemTrusted !== undefined) ||
-                  (diagnosis.caUserTrusted !== null && diagnosis.caUserTrusted !== undefined) ? (
-                    <span
-                      className={`doctor-pill ${
-                        diagnosis.caSystemTrusted === true
-                          ? 'ok'
-                          : diagnosis.caUserTrusted === true
-                            ? 'warn'
-                            : diagnosis.caSystemTrusted === false && diagnosis.caUserTrusted === false
-                              ? 'danger'
-                              : ''
-                      }`}
-                    >
-                      {diagnosis.caSystemTrusted === true
-                        ? '系统 CA 已信任 ✓'
-                        : diagnosis.caUserTrusted === true
-                          ? '仅用户 CA（Android 7+ 发行版默认不信任）'
-                          : diagnosis.caSystemTrusted === false && diagnosis.caUserTrusted === false
-                            ? '未安装抓包 CA'
-                            : 'CA 状态未知（需权限或核验）'}
-                    </span>
-                  ) : null}
+                  <span className={`doctor-pill ${diagnosis.caSystemTrusted ? 'ok' : diagnosis.caUserTrusted ? 'warn' : 'danger'}`}>
+                    {diagnosis.caSystemTrusted ? '系统 CA 已信任 ✓' : diagnosis.caUserTrusted ? '仅用户 CA' : '未安装系统 CA'}
+                  </span>
                   {(tunnelPort || diagnosis.emulatorHttpProxyActive) && (
-                    <span
-                      className="doctor-pill ok"
-                      title={
-                        diagnosis.tunnelMitm !== false
-                          ? 'QEMU 透明隧道已启用 SNI HTTPS 解密，可捕获原生库 / Flutter / Rust / 绕过系统代理的应用流量'
-                          : 'QEMU -http-proxy TCP 透传隧道已启用'
-                      }
-                    >
-                      {diagnosis.tunnelMitm !== false ? 'SNI HTTPS 隧道' : '模拟器 TCP 隧道'}
-                      {tunnelPort ? ` :${tunnelPort}` : '已启用'}
+                    <span className="doctor-pill ok">
+                      {diagnosis.tunnelMitm !== false ? 'SNI HTTPS 隧道' : 'TCP 隧道'}
+                      {tunnelPort ? ` :${tunnelPort}` : ' 已启用'}
                     </span>
-                  )}
-                  {diagnosis.issues && diagnosis.issues.length > 0 && (
-                    <button
-                      type="button"
-                      className="ui-btn sm ghost"
-                      style={{ marginLeft: 'auto', color: 'var(--warn)' }}
-                      onClick={() => setShowDoctor((v) => !v)}
-                    >
-                      <AlertTriangle size={12} />
-                      {showDoctor ? '收起诊断建议' : `查看 ${diagnosis.issues.length} 条排查建议`}
-                    </button>
                   )}
                 </div>
-                {showDoctor && (
-                  <div className="doctor-panel">
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                      <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                        <Stethoscope size={13} style={{ color: 'var(--accent)' }} />
-                        实时抓包诊断助手
-                      </strong>
-                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                        {!port && (
-                          <button
-                            type="button"
-                            className="ui-btn sm success"
-                            disabled={busy}
-                            onClick={() => void run(setProxy)}
-                          >
-                            <Play size={11} /> 开启抓包
-                          </button>
-                        )}
-                        {p.selectedDevice && !p.selectedDevice.startsWith('sim-') && pkg && (
-                          <button
-                            type="button"
-                            className="ui-btn sm"
-                            disabled={busy}
-                            onClick={() =>
-                              void run(async () => {
-                                await invoke('emulator.app_action', {
-                                  deviceId: p.selectedDevice,
-                                  action: 'restart',
-                                  packageName: pkg,
-                                });
-                                setStatusBanner(`已重启 ${pkg} 以重新读取设备代理配置`);
-                              })
-                            }
-                          >
-                            <RefreshCw size={11} /> 重启目标应用
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className="ui-btn sm"
-                          onClick={() => void runDiagnosis()}
-                        >
-                          <RefreshCw size={11} /> 重新检测
-                        </button>
-                      </div>
-                    </div>
-                    {diagnosis.issues && diagnosis.issues.length > 0 ? (
-                      <ul className="doctor-issue-list">
-                        {diagnosis.issues.map((issue, idx) => (
-                          <li key={'iss-' + idx} style={{ color: 'var(--warn)' }}>
-                            {issue}
-                          </li>
-                        ))}
-                      </ul>
-                    ) : (
-                      <div style={{ fontSize: 11.5, color: 'var(--ok)' }}>
-                        ✓ 当前代理链路配置正常，可直接在左侧设备操作应用触发流量。
-                      </div>
-                    )}
-                    {diagnosis.recommendations && diagnosis.recommendations.length > 0 && (
-                      <ul className="doctor-issue-list">
-                        {diagnosis.recommendations.map((rec, idx) => (
-                          <li key={'rec-' + idx}>{rec}</li>
-                        ))}
-                      </ul>
-                    )}
-                    {diagnosis.emulatorHttpProxyHint && (
-                      <div style={{ fontSize: 11, color: 'var(--dim)', fontFamily: 'var(--font-mono)' }}>
-                        模拟器 TCP 隧道提示：{diagnosis.emulatorHttpProxyHint}
-                      </div>
-                    )}
+                {diagnosis.issues && diagnosis.issues.length > 0 ? (
+                  <ul className="doctor-issue-list">
+                    {diagnosis.issues.map((issue, idx) => (
+                      <li key={'iss-' + idx} style={{ color: 'var(--warn)' }}>
+                        {issue}
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <div style={{ fontSize: 11.5, color: 'var(--ok)' }}>
+                    ✓ 抓包链路正常，在左侧模拟器操作应用即可看到请求。
                   </div>
                 )}
-              </>
-            )}
-
-            {/* Compact Filter Strip */}
-            <div className="d-bar-sub">
-              <label className="ui-search-wrap" style={{ flex: 1, minWidth: 150, height: 26 }}>
-                <Search size={12} />
-                <input
-                  aria-label="筛选主机或路径"
-                  placeholder="搜索 URL / 域名 / 路径…"
-                  value={query}
-                  onChange={(e) => filter(e.target.value)}
-                />
-              </label>
-
-              <select
-                className="ui-select"
-                style={{ height: 26 }}
-                aria-label="请求方法"
-                value={filters.method}
-                onChange={(e) =>
-                  setFilters({ ...filters, method: e.target.value })
-                }
-              >
-                <option value="">全部方法</option>
-                {['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD'].map((m) => (
-                  <option key={m} value={m}>
-                    {m}
-                  </option>
-                ))}
-              </select>
-
-              <select
-                className="ui-select"
-                style={{ height: 26 }}
-                aria-label="状态码"
-                value={filters.status}
-                onChange={(e) =>
-                  setFilters({ ...filters, status: e.target.value })
-                }
-              >
-                <option value="">全部状态</option>
-                <option value="2xx">2xx 成功</option>
-                <option value="3xx">3xx 重定向</option>
-                <option value="4xx">4xx 客户端错</option>
-                <option value="5xx">5xx 服务端错</option>
-              </select>
-
-              <div className="seg-tabs compact">
-                {(
-                  [
-                    ['', '全部'],
-                    ['json', 'JSON'],
-                    ['html', 'HTML'],
-                    ['javascript', 'JS'],
-                    ['image', '图片'],
-                  ] as const
-                ).map(([val, label]) => (
-                  <button
-                    type="button"
-                    key={label}
-                    aria-pressed={filters.mime === val}
-                    onClick={() => setFilters({ ...filters, mime: val })}
-                  >
-                    {label}
-                  </button>
-                ))}
               </div>
-            </div>
+            )}
 
             {flows.length === 0 ? (
               <div className="ui-empty">
@@ -1446,24 +1502,137 @@ export function DynamicWorkbench(p: Props) {
     }
   }
 
+  const hasRealDevice = Boolean(
+    p.selectedDevice && !p.selectedDevice.startsWith('sim-')
+  );
+  const openNav = (kind: PanelKind) => {
+    setActiveNav(kind);
+    setShowNavMore(false);
+    dock.current?.open(
+      kind,
+      kind === 'source'
+        ? source?.className || p.workspace.classes[0]?.className
+        : undefined,
+      true
+    );
+  };
+  const allSetupOk = Boolean(
+    setupResult &&
+      setupResult.steps.length > 0 &&
+      setupResult.steps.every((s) => s.ok || s.skipped)
+  );
+
   return (
     <div className="dynamic-workbench">
-      {/* Top Session & Device Control Toolbar */}
-      <div className="d-bar">
-        <Radio size={15} style={{ color: 'var(--accent)', flexShrink: 0 }} />
-        <strong style={{ fontSize: 13 }}>动态工作台</strong>
+      {/* Unified Single-Row Dynamic Navigation & Session Bar */}
+      <div className="d-bar" style={{ gap: 8 }}>
+        <div className="seg-tabs compact">
+          {(
+            [
+              ['hub', '首页', Home],
+              ['traffic', '抓包', Network],
+              ['probe', 'Frida', Radio],
+              ['logs', '日志', FileText],
+              ['storage', '存储', Database],
+            ] as const
+          ).map(([kind, label, Icon]) => (
+            <button
+              type="button"
+              key={kind}
+              aria-pressed={activeNav === kind}
+              onClick={() => openNav(kind)}
+            >
+              <Icon size={12} />
+              {label}
+              {kind === 'traffic' && port ? (
+                <span className="status-dot ok" style={{ width: 6, height: 6 }} />
+              ) : null}
+              {kind === 'probe' && p.events.length > 0 ? (
+                <span className="ui-badge info" style={{ padding: '0 4px', fontSize: 10 }}>
+                  {p.events.length}
+                </span>
+              ) : null}
+            </button>
+          ))}
+        </div>
 
-        {p.session && (
-          <span className="ui-badge ok">
-            ● PID {p.session.pid || '已附加'} · {p.session.engine}
-          </span>
-        )}
+        <div className="dock-menu-anchor" ref={navMoreRef}>
+          <button
+            type="button"
+            className="ui-btn sm"
+            aria-expanded={showNavMore}
+            aria-pressed={
+              activeNav !== 'hub' &&
+              activeNav !== 'traffic' &&
+              activeNav !== 'probe' &&
+              activeNav !== 'logs' &&
+              activeNav !== 'storage' &&
+              activeNav !== 'screen'
+            }
+            onClick={() => setShowNavMore((v) => !v)}
+          >
+            <MoreHorizontal size={13} /> 更多
+          </button>
+          {showNavMore && (
+            <div className="dock-menu" style={{ minWidth: 195 }}>
+              <div className="menu-group-label">进阶分析工具</div>
+              <button type="button" onClick={() => openNav('modules')}>
+                <Activity size={13} /> 内存与加载类
+              </button>
+              <button type="button" onClick={() => openNav('terminal')}>
+                <SquareTerminal size={13} /> ADB 终端
+              </button>
+              <button type="button" onClick={() => openNav('frameworks')}>
+                <Boxes size={13} /> Magisk / LSPosed
+              </button>
+              <button type="button" onClick={() => openNav('timeline')}>
+                <Timer size={13} /> 运行事件时间线
+              </button>
+              <button type="button" onClick={() => openNav('source')}>
+                <Code2 size={13} /> 源码联动对照
+              </button>
+              <button type="button" onClick={() => openNav('elf')}>
+                <Library size={13} /> 原生 SO 反编译
+              </button>
+              <hr />
+              <div className="menu-group-label">窗口布局</div>
+              <button type="button" onClick={() => openNav('screen')}>
+                <PanelLeft size={13} /> 显示模拟器画面
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowNavMore(false);
+                  dock.current?.quad?.();
+                }}
+              >
+                <LayoutGrid size={13} /> 四宫格视图
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowNavMore(false);
+                  dock.current?.reset?.();
+                  setActiveNav('hub');
+                }}
+              >
+                <RotateCcw size={13} /> 恢复默认双栏布局
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div style={{ flex: 1 }} />
 
         {settings.agent.permissionMode === 'safeAudit' && (
           <button
             type="button"
-            className="ui-btn sm warn"
-            style={{ borderColor: 'var(--warn-border)', color: 'var(--warn)', background: 'var(--warn-bg)' }}
+            className="ui-btn sm"
+            style={{
+              borderColor: 'var(--warn-border)',
+              color: 'var(--warn)',
+              background: 'var(--warn-bg)',
+            }}
             onClick={() =>
               void run(async () => {
                 await client.setPermissionMode('interactive');
@@ -1471,38 +1640,14 @@ export function DynamicWorkbench(p: Props) {
               })
             }
           >
-            <Zap size={12} /> 切换交互调试权限
+            <Zap size={12} /> 切换交互权限
           </button>
         )}
-
-        <select
-          className="ui-select"
-          style={{ height: 27, maxWidth: 210 }}
-          aria-label="设备"
-          value={p.selectedDevice}
-          onChange={(e) => p.selectDevice(e.target.value)}
-        >
-          {!p.devices.length && <option value="">无可用设备</option>}
-          {p.devices.map((d) => (
-            <option key={d.id} value={d.id}>
-              {d.name} ({d.id})
-            </option>
-          ))}
-        </select>
-
-        <button
-          type="button"
-          className="ui-btn sm icon-only"
-          title="刷新已连接设备"
-          onClick={p.refresh}
-        >
-          <RefreshCw size={13} />
-        </button>
 
         <input
           list="running-apps"
           className="ui-input"
-          style={{ width: 175, height: 27 }}
+          style={{ width: 165, height: 26 }}
           placeholder="目标应用包名…"
           value={pkg}
           onChange={(e) => choose(e.target.value)}
@@ -1518,113 +1663,93 @@ export function DynamicWorkbench(p: Props) {
           className={`ui-btn sm ${p.session ? 'danger' : 'primary'}`}
           disabled={busy || (!p.session && (!p.selectedDevice || !pkg))}
           onClick={() => void run(control)}
+          title={
+            p.session
+              ? `已附加 PID ${p.session.pid || ''} (${p.session.engine})，点击断开`
+              : '附加到目标应用进程（若已开启抓包则自动关联调用源码）'
+          }
         >
           {p.session ? <Square size={11} /> : <Zap size={12} />}
-          {p.session ? '断开进程' : '附加进程'}
+          {p.session ? `PID ${p.session.pid || '已连'} · 断开` : '附加'}
         </button>
 
-        <label
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: 4,
-            fontSize: 11.5,
-            color: 'var(--dim)',
-            cursor: 'pointer',
-          }}
-          title="附加进程时自动联动开启网络抓包与调用源码关联"
-        >
-          <input
-            type="checkbox"
-            checked={couple}
-            onChange={(e) => synergy(e.target.checked)}
-          />
-          协同抓包
-        </label>
-
-        <label
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: 4,
-            fontSize: 11.5,
-            color: 'var(--dim)',
-            cursor: 'pointer',
-          }}
-          title="启动抓包时通过 adb shell settings 自动设置设备 HTTP 代理"
-        >
-          <input
-            type="checkbox"
-            checked={configure}
-            onChange={(e) => auto(e.target.checked)}
-          />
-          自动配代理
-        </label>
-
-        <div className="dock-menu-anchor" style={{ marginLeft: 'auto' }} ref={setupPopoverRef}>
+        {!hasRealDevice ? (
           <button
             type="button"
             className="ui-btn sm primary"
-            disabled={busy || !p.selectedDevice || p.selectedDevice.startsWith('sim-')}
-            title="一键自动配齐分析环境（ADB Root、系统级 CA 证书、Frida Server 与 27042 端口转发）"
-            onClick={() => void run(runSetupSandbox)}
+            disabled={busy}
+            onClick={() => void run(() => quickStartSandbox(true))}
           >
-            <Wrench size={12} /> 一键配齐环境
+            <Play size={12} /> 启动沙箱 + 抓包
           </button>
+        ) : (
+          <div className="dock-menu-anchor" ref={setupPopoverRef}>
+            <button
+              type="button"
+              className={`ui-btn sm ${allSetupOk ? 'success' : 'primary'}`}
+              disabled={busy}
+              title="一键自动配齐分析环境（ADB Root、系统级 CA 证书、Frida Server 与 27042 端口转发）"
+              onClick={() => void run(runSetupSandbox)}
+            >
+              <Wrench size={12} /> {allSetupOk ? '✓ 环境就绪' : '一键配齐环境'}
+            </button>
 
-          {setupResult && (
-            <div className="dock-menu align-right setup-popover" role="dialog" aria-label="环境准备结果">
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '4px 6px 8px', borderBottom: '1px solid var(--line)', marginBottom: 6 }}>
-                <strong style={{ fontSize: 12 }}>环境准备 · {setupResult.deviceId}</strong>
-                <button
-                  type="button"
-                  className="ui-btn sm ghost icon-only"
-                  aria-label="关闭"
-                  onClick={() => setSetupResult(null)}
-                >
-                  <X size={12} />
-                </button>
-              </div>
-              {setupResult.steps.length ? (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  {setupResult.steps.map((s) => (
-                    <div key={s.id} className="setup-step-row">
-                      <CheckCircle2
-                        size={13}
-                        style={{
-                          color: s.ok ? 'var(--ok)' : s.skipped ? 'var(--dim)' : 'var(--warn)',
-                          flexShrink: 0,
-                          marginTop: 2,
-                        }}
-                      />
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontSize: 11.5, fontWeight: 600 }}>
-                          {s.label}{' '}
-                          <span className={`ui-badge ${s.ok ? 'ok' : s.skipped ? '' : 'warn'}`}>
-                            {s.ok ? '已就绪' : s.skipped ? '跳过' : '未完成'}
-                          </span>
-                        </div>
-                        {s.detail && (
-                          <small style={{ color: 'var(--dim)', display: 'block', marginTop: 2, lineHeight: 1.4 }}>
-                            {s.detail}
-                          </small>
-                        )}
-                      </div>
-                    </div>
-                  ))}
+            {setupResult && (
+              <div className="dock-menu align-right setup-popover" role="dialog" aria-label="环境准备结果">
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '4px 6px 8px', borderBottom: '1px solid var(--line)', marginBottom: 6 }}>
+                  <strong style={{ fontSize: 12 }}>环境准备 · {setupResult.deviceId}</strong>
+                  <button
+                    type="button"
+                    className="ui-btn sm ghost icon-only"
+                    aria-label="关闭"
+                    onClick={() => setSetupResult(null)}
+                  >
+                    <X size={12} />
+                  </button>
                 </div>
-              ) : (
-                <small style={{ color: 'var(--dim)', padding: 6 }}>已完成设备环境检测。</small>
-              )}
-            </div>
-          )}
-        </div>
+                {setupResult.steps.length ? (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {setupResult.steps.map((s) => (
+                      <div key={s.id} className="setup-step-row">
+                        <CheckCircle2
+                          size={13}
+                          style={{
+                            color: s.ok ? 'var(--ok)' : s.skipped ? 'var(--dim)' : 'var(--warn)',
+                            flexShrink: 0,
+                            marginTop: 2,
+                          }}
+                        />
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 11.5, fontWeight: 600 }}>
+                            {s.label}{' '}
+                            <span className={`ui-badge ${s.ok ? 'ok' : s.skipped ? '' : 'warn'}`}>
+                              {s.ok ? '已就绪' : s.skipped ? '跳过' : '未完成'}
+                            </span>
+                          </div>
+                          {s.detail && (
+                            <small style={{ color: 'var(--dim)', display: 'block', marginTop: 2, lineHeight: 1.4 }}>
+                              {s.detail}
+                            </small>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <small style={{ color: 'var(--dim)', padding: 6 }}>已完成设备环境检测。</small>
+                )}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       <DockWorkbench
         area="dynamic"
         hash={p.workspace.sha256 || 'empty'}
         handle={dock}
+        hideToolbar
+        focus={(spec) => setActiveNav(spec.kind)}
         choices={['screen', 'hub', ...features.map((v) => v[0]), 'elf']}
         initial={[{ kind: 'screen' }, { kind: localDraft ? 'probe' : 'hub' }]}
         quad={[
@@ -1633,15 +1758,6 @@ export function DynamicWorkbench(p: Props) {
           { kind: 'traffic' },
           { kind: 'timeline' },
         ]}
-        actions={
-          <button
-            type="button"
-            className="ui-btn sm"
-            onClick={() => dock.current?.open('terminal')}
-          >
-            <SquareTerminal size={13} /> ADB 终端
-          </button>
-        }
         target={(k) =>
           k === 'source'
             ? source?.className || p.workspace.classes[0]?.className

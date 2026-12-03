@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { ArrowUpRight, Boxes, RefreshCw, Search, Zap } from 'lucide-react';
 import { useObservation } from './controls';
 
@@ -40,7 +40,7 @@ export function MemoryModulePanel({
   const [count, setCount] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
 
-  async function read() {
+  const read = useCallback(async () => {
     if (!session) return;
     setBusy(true);
     try {
@@ -56,12 +56,21 @@ export function MemoryModulePanel({
           note?: string;
         }>('inspector.search_loaded_classes', { ...a, prefix: q });
         setClasses(r.classes || []);
-        setClassSourceNote(r.note || (r.source === 'dex_fallback' ? '当前进程为非调试发行版，已回退展示工作区 DEX 类索引。' : ''));
+        setClassSourceNote(
+          r.note ||
+            (r.source === 'dex_fallback'
+              ? '当前进程为非调试发行版，已展示工作区 DEX 类索引。'
+              : '')
+        );
         describe(null);
       } else {
+        if (!q.trim()) {
+          setCount(null);
+          return;
+        }
         const r = await call<{ instanceCount: number }>(
           'inspector.inspect_instances',
-          { ...a, className: q }
+          { ...a, className: q.trim() }
         );
         setCount(r.instanceCount);
       }
@@ -70,10 +79,20 @@ export function MemoryModulePanel({
     } finally {
       setBusy(false);
     }
-  }
+  }, [call, q, session, tab]);
+
+  // Auto-load memory maps / loaded classes on attach or tab switch
+  useEffect(() => {
+    if (session && (tab === '内存映射' || tab === '加载类')) {
+      void read();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session, tab]);
 
   const filteredMaps = maps.filter(
-    (m) => (!group || m.group === group) && m.path.toLowerCase().includes(q.toLowerCase())
+    (m) =>
+      (!group || m.group === group) &&
+      m.path.toLowerCase().includes(q.toLowerCase())
   );
 
   return (
@@ -92,37 +111,51 @@ export function MemoryModulePanel({
           ))}
         </div>
 
-        <label className="ui-search-wrap" style={{ flex: 1, minWidth: 140, maxWidth: 260, height: 26 }}>
+        <label
+          className="ui-search-wrap"
+          style={{ flex: 1, minWidth: 140, maxWidth: 260, height: 26 }}
+        >
           <Search size={12} />
           <input
-            placeholder={tab === '内存映射' ? '过滤 .so 或映射路径…' : '输入类名或包前缀…'}
+            placeholder={
+              tab === '内存映射' ? '过滤 .so 或路径…' : '输入类名或包前缀…'
+            }
             value={q}
             onChange={(e) => filter(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') void read();
+            }}
           />
         </label>
 
         {tab === '内存映射' && (
-          <select
-            className="ui-select"
-            style={{ height: 26 }}
-            value={group}
-            onChange={(e) => select(e.target.value)}
-          >
-            {['', 'App .so', 'ART / DEX', '系统', '匿名', 'RWX'].map((s) => (
-              <option key={s} value={s}>
-                {s || '全部分类'}
-              </option>
+          <div className="seg-tabs compact">
+            {[
+              ['', '全部'],
+              ['App .so', 'App .so'],
+              ['RWX', 'RWX'],
+              ['ART / DEX', 'DEX'],
+            ].map(([val, label]) => (
+              <button
+                type="button"
+                key={val}
+                aria-pressed={group === val}
+                onClick={() => select(val)}
+              >
+                {label}
+              </button>
             ))}
-          </select>
+          </div>
         )}
 
         <button
           type="button"
           className="ui-btn sm primary"
+          style={{ marginLeft: 'auto' }}
           disabled={!session || busy}
           onClick={() => void read()}
         >
-          <RefreshCw size={12} /> {busy ? '读取中…' : '读取'}
+          <RefreshCw size={12} /> {busy ? '读取中…' : '刷新'}
         </button>
       </div>
 
@@ -137,10 +170,14 @@ export function MemoryModulePanel({
           <div className="ui-empty-icon">
             <Boxes size={22} />
           </div>
-          <strong>附加进程后查看内存与已加载模块</strong>
-          <p>支持查看进程 /proc/pid/maps 内存映射权限、高亮 RWX 可写可执行页、直达 App .so 反编译及枚举运行时加载类。</p>
+          <strong>附加应用后自动查看内存与 .so 模块</strong>
+          <p>自动列出加载的 App .so（点一下直达反编译）、RWX 可写可执行页与运行时类。</p>
           {onQuickAttach && (
-            <button type="button" className="ui-btn primary" onClick={onQuickAttach}>
+            <button
+              type="button"
+              className="ui-btn primary"
+              onClick={onQuickAttach}
+            >
               <Zap size={13} /> 一键附加当前应用 {pkg ? `(${pkg})` : ''}
             </button>
           )}
@@ -151,8 +188,8 @@ export function MemoryModulePanel({
             <div className="ui-empty-icon">
               <Boxes size={20} />
             </div>
-            <strong>点击上方“读取”获取内存模块映射</strong>
-            <p>读取后可直接点击 App .so 跳转 ELF 反编译面板查看汇编与伪 C。</p>
+            <strong>{busy ? '正在读取内存映射…' : '没有匹配的映射记录'}</strong>
+            <p>切换上方分类或清空搜索条件即可查看全部映射。</p>
           </div>
         ) : (
           <div className="record-grid">
@@ -169,7 +206,12 @@ export function MemoryModulePanel({
               <tbody>
                 {filteredMaps.map((m) => (
                   <tr key={m.range + m.path}>
-                    <td style={{ fontFamily: 'var(--font-mono)', whiteSpace: 'nowrap' }}>
+                    <td
+                      style={{
+                        fontFamily: 'var(--font-mono)',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
                       {m.range}
                     </td>
                     <td>
@@ -185,11 +227,18 @@ export function MemoryModulePanel({
                         {m.permissions}
                       </span>
                     </td>
-                    <td style={{ fontFamily: 'var(--font-mono)', whiteSpace: 'nowrap' }}>
+                    <td
+                      style={{
+                        fontFamily: 'var(--font-mono)',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
                       {(m.bytes / 1024).toFixed(1)} KB
                     </td>
                     <td>
-                      <span className={`ui-badge ${m.group === 'App .so' ? 'purple' : ''}`}>
+                      <span
+                        className={`ui-badge ${m.group === 'App .so' ? 'purple' : ''}`}
+                      >
                         {m.group}
                       </span>
                     </td>
@@ -203,7 +252,12 @@ export function MemoryModulePanel({
                           {m.path} <ArrowUpRight size={12} />
                         </button>
                       ) : (
-                        <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11.5 }}>
+                        <span
+                          style={{
+                            fontFamily: 'var(--font-mono)',
+                            fontSize: 11.5,
+                          }}
+                        >
                           {m.path || '（匿名映射）'}
                         </span>
                       )}
@@ -234,11 +288,22 @@ export function MemoryModulePanel({
                   <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
                     声明的方法 ({selected.methodCount})
                   </summary>
-                  <div style={{ marginTop: 6, display: 'flex', flexDirection: 'column', gap: 3, fontFamily: 'var(--font-mono)', fontSize: 11.5 }}>
+                  <div
+                    style={{
+                      marginTop: 6,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 3,
+                      fontFamily: 'var(--font-mono)',
+                      fontSize: 11.5,
+                    }}
+                  >
                     {selected.methods.map((m) => (
                       <div key={m.name + m.signature}>
                         {m.name}
-                        <span style={{ color: 'var(--dim)' }}>{m.signature}</span>
+                        <span style={{ color: 'var(--dim)' }}>
+                          {m.signature}
+                        </span>
                       </div>
                     ))}
                   </div>
@@ -251,7 +316,10 @@ export function MemoryModulePanel({
               <button
                 type="button"
                 className="ui-btn sm ghost"
-                style={{ justifyContent: 'flex-start', fontFamily: 'var(--font-mono)' }}
+                style={{
+                  justifyContent: 'flex-start',
+                  fontFamily: 'var(--font-mono)',
+                }}
                 key={c}
                 onClick={async () => {
                   try {
@@ -280,7 +348,7 @@ export function MemoryModulePanel({
           <p>
             {count !== null
               ? `当前堆内存中类 ${q} 的存活实例数`
-              : '在上方输入完整类名后点击“读取”统计堆实例数量'}
+              : '在上方输入完整类名后按回车或点击“刷新”统计堆实例数量'}
           </p>
         </div>
       )}

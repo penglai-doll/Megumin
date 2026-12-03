@@ -95,7 +95,7 @@ function Workbench() {
   const [health, setHealth] = useState<EngineHealth>({
     status: 'ok',
     engine: 'megumin-preview-demo',
-    version: '0.1.2',
+    version: '0.1.3',
     activeWorkspaceId: DEMO_WORKSPACE.id,
     mcpEndpoint: 'http://127.0.0.1:7331/mcp',
     loadedPlugins: DEMO_PLUGINS.length,

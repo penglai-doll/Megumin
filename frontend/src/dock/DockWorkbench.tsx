@@ -66,6 +66,7 @@ interface Props {
   focus?: (spec: PanelSpec) => void;
   leftActions?: ReactNode;
   actions?: ReactNode;
+  hideToolbar?: boolean;
 }
 export function DockWorkbench(props: Props) {
   const { settings, client } = usePrefs();
@@ -195,6 +196,8 @@ export function DockWorkbench(props: Props) {
         setMenu(false);
         add({ kind, target }, undefined, reuse);
       },
+      reset: () => preset(false),
+      quad: () => preset(true),
     };
     props.handle.current = handle;
     let timer: ReturnType<typeof setTimeout> | undefined,
@@ -255,79 +258,81 @@ export function DockWorkbench(props: Props) {
   );
   return (
     <div className="docking">
-      <div className="workspace-toolbar dock-tools">
-        {props.leftActions && (
-          <div className="dock-toolbar-group">{props.leftActions}</div>
-        )}
-        <div
-          className="dock-toolbar-group"
-          style={props.leftActions ? { marginLeft: 'auto' } : undefined}
-        >
-          <div className="dock-menu-anchor" ref={menuWrapRef}>
+      {!props.hideToolbar && (
+        <div className="workspace-toolbar dock-tools">
+          {props.leftActions && (
+            <div className="dock-toolbar-group">{props.leftActions}</div>
+          )}
+          <div
+            className="dock-toolbar-group"
+            style={props.leftActions ? { marginLeft: 'auto' } : undefined}
+          >
+            <div className="dock-menu-anchor" ref={menuWrapRef}>
+              <button
+                type="button"
+                className="command"
+                aria-haspopup="menu"
+                aria-expanded={menu}
+                onClick={() => setMenu((v) => !v)}
+              >
+                <Plus size={14} />
+                添加窗口
+              </button>
+              {menu && (
+                <div
+                  role="menu"
+                  className={`dock-menu ${props.leftActions ? 'align-right' : ''}`}
+                >
+                  {props.choices.map((k) => (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      key={k}
+                      onClick={() =>
+                        props.handle.current?.open(k, latest.current.target?.(k))
+                      }
+                    >
+                      {panels[k][0]}
+                      <small>{panels[k][1] ? '可多开' : '单例'}</small>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+            {props.actions}
             <button
               type="button"
               className="command"
-              aria-haspopup="menu"
-              aria-expanded={menu}
-              onClick={() => setMenu((v) => !v)}
+              title="将当前窗口悬浮"
+              aria-label="悬浮窗口"
+              onClick={() => {
+                const a = api.current;
+                if (a?.activePanel) a.addFloatingGroup(a.activePanel);
+              }}
             >
-              <Plus size={14} />
-              添加窗口
+              <AppWindow size={14} />
             </button>
-            {menu && (
-              <div
-                role="menu"
-                className={`dock-menu ${props.leftActions ? 'align-right' : ''}`}
-              >
-                {props.choices.map((k) => (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    key={k}
-                    onClick={() =>
-                      props.handle.current?.open(k, latest.current.target?.(k))
-                    }
-                  >
-                    {panels[k][0]}
-                    <small>{panels[k][1] ? '可多开' : '单例'}</small>
-                  </button>
-                ))}
-              </div>
-            )}
+            <button
+              type="button"
+              className="command"
+              title="四宫格"
+              aria-label="四宫格"
+              onClick={() => preset(true)}
+            >
+              <LayoutGrid size={14} />
+            </button>
+            <button
+              type="button"
+              className="command"
+              title="恢复默认布局"
+              aria-label="恢复默认布局"
+              onClick={() => preset(false)}
+            >
+              <RotateCcw size={14} />
+            </button>
           </div>
-          {props.actions}
-          <button
-            type="button"
-            className="command"
-            title="将当前窗口悬浮"
-            aria-label="悬浮窗口"
-            onClick={() => {
-              const a = api.current;
-              if (a?.activePanel) a.addFloatingGroup(a.activePanel);
-            }}
-          >
-            <AppWindow size={14} />
-          </button>
-          <button
-            type="button"
-            className="command"
-            title="四宫格"
-            aria-label="四宫格"
-            onClick={() => preset(true)}
-          >
-            <LayoutGrid size={14} />
-          </button>
-          <button
-            type="button"
-            className="command"
-            title="恢复默认布局"
-            aria-label="恢复默认布局"
-            onClick={() => preset(false)}
-          >
-            <RotateCcw size={14} />
-          </button>
         </div>
-      </div>
+      )}
       <Content.Provider
         value={(spec, changeTarget) =>
           props.renderPanel(spec, (target) => {

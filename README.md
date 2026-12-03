@@ -1,6 +1,6 @@
 # MEGUMIN (惠惠) — All-in-One Rust APK Analysis Workbench
 
-[![Release](https://img.shields.io/badge/release-v0.1.2-crimson)](https://github.com/penglai-doll/Megumin/releases/tag/v0.1.2)
+[![Release](https://img.shields.io/badge/release-v0.1.3-crimson)](https://github.com/penglai-doll/Megumin/releases/tag/v0.1.3)
 [![Rust](https://img.shields.io/badge/Rust-2024%20Edition-orange)](#从源码构建)
 [![Tauri v2](https://img.shields.io/badge/Desktop-Tauri%20v2-24C8DB)](#下载与安装)
 [![MCP](https://img.shields.io/badge/MCP-82%20Unified%20Tools-9d6bff)](#ai-助手与-mcp-协议)
@@ -37,11 +37,11 @@
 
 ## 下载与安装
 
-前往 [**GitHub Releases (v0.1.2)**](https://github.com/penglai-doll/Megumin/releases/tag/v0.1.2) 下载 Windows x64 安装包或便携版（内置 Rizin + `rz-ghidra` 引擎与独立 CLI）：
+前往 [**GitHub Releases (v0.1.3)**](https://github.com/penglai-doll/Megumin/releases/tag/v0.1.3) 下载 Windows x64 安装包或便携版（内置 Rizin + `rz-ghidra` 引擎与独立 CLI）：
 
-- `Megumin_0.1.2_x64-lite-setup.exe` — Windows NSIS 安装程序（推荐）
-- `Megumin_0.1.2_x64-lite-setup.msi` — Windows MSI 安装包
-- `Megumin_0.1.2_x64-lite-portable.7z` — 免安装便携版（解压后运行 `Megumin.exe`）
+- `Megumin_0.1.3_x64-lite-setup.exe` — Windows NSIS 安装程序（推荐）
+- `Megumin_0.1.3_x64-lite-setup.msi` — Windows MSI 安装包
+- `Megumin_0.1.3_x64-lite-portable.7z` — 免安装便携版（解压后运行 `Megumin.exe`）
 - `SHA256SUMS.txt` — 发布包 SHA-256 校验清单
 
 > **提示**：Lite 版直接复用本机已安装的 Android Studio 模拟器或 USB 调试设备。如需制作完全离线的 Android 沙箱便携目录，可使用仓库内置的 [`scripts/prepare-sandbox.py`](scripts/prepare-sandbox.py) 从官方源校验组装，再通过 `scripts/build-windows-exe.ps1 -Profile full -SandboxDir <目录>` 打包。

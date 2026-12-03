@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   Activity,
   Check,
@@ -6,6 +6,7 @@ import {
   Copy,
   Eye,
   FileCode2,
+  MoreHorizontal,
   Play,
   RefreshCw,
   Save,
@@ -17,7 +18,7 @@ import { usePrefs } from '../settings';
 import type { DynamicSessionInfo, ProbeTemplate } from '../types/protocol';
 import { SyntaxCodeView } from '../components/SyntaxCodeView';
 
-const DEFAULT_SCRIPT = `// Megumin Frida 实时脚本（点击“运行 Frida 脚本”将直接注入目标进程并实时回传 send() 与 console.log()）
+const DEFAULT_SCRIPT = `// 直接点击右上角“运行脚本”即可实时注入并查看输出（支持 Frida 16 & 17）
 Java.perform(function () {
   console.log('[Megumin] Java Runtime attached');
   send({ category: 'lifecycle', title: 'Frida 脚本已就绪', message: 'Java Runtime attached' });
@@ -26,7 +27,7 @@ Java.perform(function () {
 
 const TEMPLATES: { label: string; code: string }[] = [
   {
-    label: 'Java 方法观测',
+    label: 'Java Hook',
     code: `Java.perform(function () {
   const Activity = Java.use('android.app.Activity');
   Activity.onResume.implementation = function () {
@@ -37,7 +38,7 @@ const TEMPLATES: { label: string; code: string }[] = [
 `,
   },
   {
-    label: 'Crypto 算法审计',
+    label: '加密算法',
     code: `Java.perform(function () {
   const Cipher = Java.use('javax.crypto.Cipher');
   Cipher.getInstance.overload('java.lang.String').implementation = function (algo) {
@@ -48,8 +49,41 @@ const TEMPLATES: { label: string; code: string }[] = [
 `,
   },
   {
-    label: 'Native 符号观测',
-    code: `// 监听指定 .so 导出符号入参及返回值
+    label: 'SSL 抓包解绑',
+    code: `// 通用 OkHttp / TrustManager 证书校验放行（适合测试抓包遇到 SSL Pinning 时使用）
+Java.perform(function () {
+  try {
+    const X509TrustManager = Java.use('javax.net.ssl.X509TrustManager');
+    const SSLContext = Java.use('javax.net.ssl.SSLContext');
+    const TrustAll = Java.registerClass({
+      name: 'io.megumin.TrustAllManager',
+      implements: [X509TrustManager],
+      methods: {
+        checkClientTrusted(chain, authType) {},
+        checkServerTrusted(chain, authType) {},
+        getAcceptedIssuers() { return []; },
+      },
+    });
+    const init = SSLContext.init.overload('[Ljavax.net.ssl.KeyManager;', '[Ljavax.net.ssl.TrustManager;', 'java.security.SecureRandom');
+    init.implementation = function (km, tm, sr) {
+      send({ category: 'network', title: 'SSLContext.init bypassed' });
+      return init.call(this, km, [TrustAll.$new()], sr);
+    };
+  } catch (e) {
+    console.log('SSLContext hook skipped: ' + e);
+  }
+  try {
+    const Pinner = Java.use('okhttp3.CertificatePinner');
+    Pinner.check.overload('java.lang.String', 'java.util.List').implementation = function (host) {
+      send({ category: 'network', title: 'OkHttp Pinning bypassed', host: host });
+    };
+  } catch (_) {}
+});
+`,
+  },
+  {
+    label: 'Native 符号',
+    code: `// 监听指定 .so 导出函数入参及返回值
 const libName = 'libapp.so';
 const symName = 'JNI_OnLoad';
 const addr = Module.findExportByName(libName, symName);
@@ -128,6 +162,7 @@ export function FridaStudioPanel({
   device,
   pkg,
   draft,
+  eventCount = 0,
   onQuickAttach,
   onSessionUpdate,
   children,
@@ -137,12 +172,13 @@ export function FridaStudioPanel({
   device?: string;
   pkg?: string;
   draft?: Record<string, unknown> | null;
+  eventCount?: number;
   onQuickAttach?: () => void;
   onSessionUpdate?: (info: DynamicSessionInfo) => void;
   children: ReactNode;
 }) {
   const { client } = usePrefs();
-  const [tab, setTab] = useState<'editor' | 'library' | 'events'>('editor');
+  const [tab, setTab] = useState<'editor' | 'events' | 'library'>('editor');
   const [injectMode, setInjectMode] = useState<'attach' | 'spawn'>('attach');
   const [selected, setSelected] = useState<string[]>([
     'probe.network',
@@ -160,18 +196,28 @@ export function FridaStudioPanel({
   const [errMsg, setErrMsg] = useState('');
   const [running, setRunning] = useState(false);
   const [copied, setCopied] = useState(false);
-  const [copiedCmd, setCopiedCmd] = useState(false);
+  const [showMore, setShowMore] = useState(false);
+  const moreRef = useRef<HTMLDivElement>(null);
   const [fridaEnv, setFridaEnv] = useState<{
     fridaPid?: string;
     fridaBinaryStaged?: boolean | null;
-    adbForward27042?: boolean | null;
     hostFridaVersion?: string | null;
-    hostFridaPath?: string | null;
     customJsExecution?: boolean;
   } | null>(null);
   const [startingServer, setStartingServer] = useState(false);
 
   const hasRealDevice = Boolean(device) && !device?.startsWith('sim-');
+
+  useEffect(() => {
+    if (!showMore) return;
+    const onDown = (e: PointerEvent) => {
+      if (moreRef.current && !moreRef.current.contains(e.target as Node)) {
+        setShowMore(false);
+      }
+    };
+    document.addEventListener('pointerdown', onDown, true);
+    return () => document.removeEventListener('pointerdown', onDown, true);
+  }, [showMore]);
 
   const refreshFridaEnv = useCallback(async () => {
     if (!client.isLive || !hasRealDevice || !device) {
@@ -210,7 +256,7 @@ export function FridaStudioPanel({
     setTab('editor');
     setStatusInfo({
       kind: 'info',
-      text: '已载入豆之助生成的 Frida 脚本，点击右上角“运行 Frida 脚本”即可直接注入目标进程！',
+      text: '已载入豆之助生成的 Frida 脚本，直接点击“运行脚本”即可注入。',
     });
     setErrMsg('');
   }, [draft]);
@@ -222,29 +268,17 @@ export function FridaStudioPanel({
     setStatusInfo(null);
     try {
       const staged = fridaEnv?.fridaBinaryStaged === true;
-      if (staged) {
-        const rec = await client.invokeTool('framework.manage_frida_server', {
-          deviceId: device,
-          action: 'start',
-        });
-        if (!rec.ok) throw Error(rec.summary);
-        const data = rec.data as { pid?: string; forwarded?: boolean };
-        setStatusInfo({
-          kind: 'ok',
-          text: `frida-server 已启动（PID ${data.pid || '?'}，27042 端口${data.forwarded ? '已转发' : '待转发'}）`,
-        });
-      } else {
-        const rec = await client.invokeTool('emulator.provision', {
-          deviceId: device,
-          component: 'frida',
-        });
-        if (!rec.ok) throw Error(rec.summary);
-        const data = rec.data as { message?: string };
-        setStatusInfo({
-          kind: 'ok',
-          text: data.message || 'Frida Server 已部署并启动',
-        });
-      }
+      const rec = staged
+        ? await client.invokeTool('framework.manage_frida_server', {
+            deviceId: device,
+            action: 'start',
+          })
+        : await client.invokeTool('emulator.provision', {
+            deviceId: device,
+            component: 'frida',
+          });
+      if (!rec.ok) throw Error(rec.summary);
+      setStatusInfo({ kind: 'ok', text: 'frida-server 已启动，可直接运行脚本！' });
       await refreshFridaEnv();
     } catch (e) {
       setErrMsg(e instanceof Error ? e.message : String(e));
@@ -258,9 +292,9 @@ export function FridaStudioPanel({
     setErrMsg('');
     setStatusInfo(null);
     try {
-      if (!client.isLive) throw Error('请先连接本地 Rust 分析引擎');
-      if (!device) throw Error('请先在顶部工具栏选择已连接的设备');
-      if (!pkg) throw Error('请先在顶部输入目标应用包名');
+      if (!client.isLive) throw Error('请先连接本地分析引擎');
+      if (!device) throw Error('请先选择或启动设备');
+      if (!pkg) throw Error('请先在顶部填写或选择目标应用包名');
       const res = await client.requestJson<RunScriptResponse>(
         '/api/dynamic/run-script',
         {
@@ -287,19 +321,16 @@ export function FridaStudioPanel({
           startedAt: res.startedAt,
         });
       }
-      const probeCount = res.activeProbes?.length ?? selected.length;
       if (res.customScriptExecuted) {
         setStatusInfo({
           kind: 'ok',
-          text: `Frida 脚本已实时注入运行（Frida ${res.fridaVersion || ''} · PID ${res.pid}），输出将实时流入“实时事件流”标签页！`,
+          text: `Frida 脚本已注入运行（PID ${res.pid}），输出正在流入“实时输出”。`,
         });
         await refreshFridaEnv();
       } else {
         setStatusInfo({
           kind: 'info',
-          text: `已启用 ${probeCount} 项动态探针（引擎：${res.engine} · PID ${res.pid}）。${
-            res.warning || '请先点击“启动 frida-server”后再运行自定义 JS 脚本。'
-          }`,
+          text: res.warning || `已启用内置探针（PID ${res.pid}）。`,
         });
       }
     } catch (e) {
@@ -313,22 +344,17 @@ export function FridaStudioPanel({
     setErrMsg('');
     setStatusInfo(null);
     try {
-      const trimmed = scriptName.trim();
-      if (!trimmed || !/^[A-Za-z0-9_-]{1,64}$/.test(trimmed)) {
+      const trimmed = scriptName.trim() || 'default_audit';
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(trimmed)) {
         throw Error('组合名称仅支持字母、数字、下划线或连字符');
-      }
-      if (!selected.length) {
-        throw Error('请先在“内置探针库”勾选至少一项遥测预设');
       }
       await client.requestJson('/api/dynamic/scripts', {
         method: 'PUT',
-        body: JSON.stringify({
-          name: trimmed,
-          probes: selected,
-        }),
+        body: JSON.stringify({ name: trimmed, probes: selected }),
       });
       await refreshSaved();
-      setStatusInfo({ kind: 'ok', text: `已保存预设组合 "${trimmed}"（含 ${selected.length} 项探针）` });
+      setShowMore(false);
+      setStatusInfo({ kind: 'ok', text: `已保存组合 "${trimmed}"` });
     } catch (e) {
       setErrMsg(e instanceof Error ? e.message : String(e));
     }
@@ -336,14 +362,14 @@ export function FridaStudioPanel({
 
   return (
     <section className="d-panel probe-studio">
-      {/* Top Studio Header Bar */}
+      {/* Row 1: Primary Tabs + Run Button */}
       <div className="d-bar">
         <div className="seg-tabs compact">
           {(
             [
-              ['editor', 'Frida 脚本', Code2],
-              ['library', `内置探针库 (${selected.length})`, FileCode2],
-              ['events', '实时事件流', Activity],
+              ['editor', '脚本', Code2],
+              ['events', `实时输出${eventCount ? ` (${eventCount})` : ''}`, Activity],
+              ['library', '内置探针', FileCode2],
             ] as const
           ).map(([id, label, Icon]) => (
             <button
@@ -358,20 +384,20 @@ export function FridaStudioPanel({
         </div>
 
         <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-          <div className="seg-tabs compact" title="目标进程附着方式（Spawn 会在未运行时拉起应用）">
+          <div className="seg-tabs compact" title="Attach 附加到已运行应用；Spawn 重新拉起应用">
             <button
               type="button"
               aria-pressed={injectMode === 'attach'}
               onClick={() => setInjectMode('attach')}
             >
-              Attach 附加
+              Attach
             </button>
             <button
               type="button"
               aria-pressed={injectMode === 'spawn'}
               onClick={() => setInjectMode('spawn')}
             >
-              Spawn 拉起
+              Spawn
             </button>
           </div>
           <button
@@ -381,102 +407,38 @@ export function FridaStudioPanel({
             onClick={() => void runTelemetry()}
           >
             <Play size={12} />
-            {running ? '注入中…' : '运行 Frida 脚本'}
+            {running ? '注入中…' : '运行脚本'}
           </button>
         </div>
       </div>
 
-      {/* Live Frida Environment Diagnostics Strip */}
-      {hasRealDevice && fridaEnv && (
-        <div className="doctor-strip">
-          <span className={`doctor-pill ${fridaEnv.fridaPid ? 'ok' : 'warn'}`}>
-            {fridaEnv.fridaPid
-              ? `frida-server 运行中 (PID ${fridaEnv.fridaPid})`
-              : fridaEnv.fridaBinaryStaged
-                ? 'frida-server 已部署但未启动'
-                : '设备未启动 frida-server'}
-          </span>
-          {!fridaEnv.fridaPid && (
-            <button
-              type="button"
-              className="ui-btn sm primary"
-              disabled={startingServer}
-              onClick={() => void startFridaServerNow()}
-            >
-              <Zap size={11} />
-              {startingServer
-                ? '正在启动…'
-                : fridaEnv.fridaBinaryStaged
-                  ? '一键启动 frida-server'
-                  : '一键部署并启动 Frida'}
-            </button>
-          )}
-          {fridaEnv.hostFridaVersion !== undefined && (
-            <span
-              className={`doctor-pill ${fridaEnv.hostFridaVersion ? 'ok' : 'warn'}`}
-              title={fridaEnv.hostFridaPath || ''}
-            >
-              {fridaEnv.hostFridaVersion
-                ? `本机 Frida v${fridaEnv.hostFridaVersion}${fridaEnv.customJsExecution ? ' · 实时执行就绪' : ''}`
-                : '本机未检测到 python frida'}
-            </span>
-          )}
-          {fridaEnv.adbForward27042 !== undefined && fridaEnv.adbForward27042 !== null && (
-            <span className={`doctor-pill ${fridaEnv.adbForward27042 ? 'ok' : ''}`}>
-              {fridaEnv.adbForward27042 ? 'ADB 27042 转发 ✓' : '27042 未转发'}
-            </span>
-          )}
-          <div style={{ marginLeft: 'auto', display: 'flex', gap: 5 }}>
-            {pkg && (
-              <button
-                type="button"
-                className="ui-btn sm"
-                title="复制在本机终端执行的 Frida 命令（请先将脚本保存为 script.js）"
-                onClick={() => {
-                  const cmd =
-                    injectMode === 'spawn'
-                      ? `frida -D ${device} -f ${pkg} -l script.js`
-                      : `frida -D ${device} -n ${pkg} -l script.js`;
-                  void navigator.clipboard.writeText(cmd);
-                  setCopiedCmd(true);
-                  window.setTimeout(() => setCopiedCmd(false), 1600);
-                }}
-              >
-                {copiedCmd ? <Check size={11} /> : <Terminal size={11} />}
-                {copiedCmd ? '已复制命令' : '复制 Frida CLI 命令'}
-              </button>
-            )}
-            <button
-              type="button"
-              className="ui-btn sm icon-only"
-              title="刷新 Frida 运行环境状态"
-              onClick={() => void refreshFridaEnv()}
-            >
-              <RefreshCw size={11} />
-            </button>
-          </div>
+      {/* Show a single helpful banner ONLY if frida-server is stopped */}
+      {hasRealDevice && fridaEnv && !fridaEnv.fridaPid && (
+        <div className="ui-alert info" style={{ margin: '6px 10px 0', alignItems: 'center' }}>
+          <span>当前设备尚未启动 frida-server（直接点击“运行脚本”也会尝试自动启动）</span>
+          <button
+            type="button"
+            className="ui-btn sm primary"
+            disabled={startingServer}
+            onClick={() => void startFridaServerNow()}
+          >
+            <Zap size={11} />
+            {startingServer ? '启动中…' : '一键启动 Frida'}
+          </button>
         </div>
       )}
 
-      {/* Draft Notification Banner from AI / Static Codex / ELF */}
       {draft && (
         <div className="probe-draft-banner">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: 1 }}>
             <Sparkles size={14} style={{ color: 'var(--purple)', flexShrink: 0 }} />
-            <div style={{ minWidth: 0 }}>
-              <strong style={{ fontSize: 12 }}>
-                豆之助观测方案 · {String(draft.symbol || draft.className || '目标方法')}
-              </strong>
-              {(draft.summary || draft.explanation) ? (
-                <div style={{ fontSize: 11, color: 'var(--dim)' }}>
-                  {String(draft.summary || draft.explanation)}
-                </div>
-              ) : null}
-            </div>
+            <strong style={{ fontSize: 12 }}>
+              豆之助生成 · {String(draft.symbol || draft.className || '目标方法')}
+            </strong>
           </div>
           {!session && onQuickAttach && (
             <button type="button" className="ui-btn sm primary" onClick={onQuickAttach}>
-              <Zap size={12} /> 附加目标进程
+              <Zap size={12} /> 附加进程
             </button>
           )}
         </div>
@@ -493,76 +455,110 @@ export function FridaStudioPanel({
         </div>
       )}
 
-      {/* TAB 1: Script Draft Editor */}
+      {/* TAB 1: Script Editor */}
       {tab === 'editor' && (
         <>
-          <div className="d-bar-sub">
-            <input
-              className="ui-input"
-              style={{ width: 145, height: 26 }}
-              placeholder="预设组合名…"
-              value={scriptName}
-              onChange={(e) => setScriptName(e.target.value)}
-            />
-            <button
-              type="button"
-              className="ui-btn sm"
-              disabled={!client.isLive}
-              onClick={() => void savePresetGroup()}
-              title="将当前勾选的内置探针组合保存到脚本目录"
-            >
-              <Save size={12} /> 保存预设组合
-            </button>
-            <button
-              type="button"
-              className="ui-btn sm"
-              onClick={() => {
-                void navigator.clipboard.writeText(code);
-                setCopied(true);
-                window.setTimeout(() => setCopied(false), 1400);
-              }}
-            >
-              {copied ? <Check size={12} /> : <Copy size={12} />}
-              {copied ? '已复制' : '复制脚本'}
-            </button>
-            {saved.length > 0 && (
-              <select
-                className="ui-select"
-                style={{ height: 26, maxWidth: 150 }}
-                aria-label="读取已保存组合"
-                defaultValue=""
-                onChange={(e) => {
-                  const found = saved.find((v) => v.name === e.target.value);
-                  if (found) {
-                    setScriptName(found.name);
-                    if (found.probes) setSelected(found.probes);
-                  }
+          <div className="d-bar-sub" style={{ gap: 5, flexWrap: 'wrap' }}>
+            <span style={{ fontSize: 11, color: 'var(--dim)' }}>常用模板：</span>
+            {TEMPLATES.map((tpl) => (
+              <button
+                type="button"
+                key={tpl.label}
+                className="ui-btn sm ghost"
+                onClick={() => setCode(tpl.code)}
+              >
+                {tpl.label}
+              </button>
+            ))}
+
+            <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 5 }}>
+              <button
+                type="button"
+                className="ui-btn sm"
+                onClick={() => {
+                  void navigator.clipboard.writeText(code);
+                  setCopied(true);
+                  window.setTimeout(() => setCopied(false), 1400);
                 }}
               >
-                <option value="">读取已保存组合…</option>
-                {saved.map((x) => (
-                  <option key={x.name} value={x.name}>
-                    {x.name}
-                  </option>
-                ))}
-              </select>
-            )}
-            <div style={{ marginLeft: 'auto', display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-              {TEMPLATES.map((tpl) => (
+                {copied ? <Check size={12} /> : <Copy size={12} />}
+                {copied ? '已复制' : '复制'}
+              </button>
+
+              <div className="dock-menu-anchor" ref={moreRef}>
                 <button
                   type="button"
-                  key={tpl.label}
-                  className="ui-btn sm ghost"
-                  onClick={() => setCode(tpl.code)}
+                  className="ui-btn sm icon-only"
+                  title="更多脚本选项"
+                  onClick={() => setShowMore((v) => !v)}
                 >
-                  + {tpl.label}
+                  <MoreHorizontal size={13} />
                 </button>
-              ))}
+                {showMore && (
+                  <div className="dock-menu align-right" style={{ minWidth: 210, padding: 8 }}>
+                    {pkg && device && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const cmd =
+                            injectMode === 'spawn'
+                              ? `frida -D ${device} -f ${pkg} -l script.js`
+                              : `frida -D ${device} -n ${pkg} -l script.js`;
+                          void navigator.clipboard.writeText(cmd);
+                          setShowMore(false);
+                          setStatusInfo({ kind: 'ok', text: '已复制终端 Frida CLI 命令' });
+                        }}
+                      >
+                        <Terminal size={12} /> 复制 Frida CLI 命令
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowMore(false);
+                        void refreshFridaEnv();
+                      }}
+                    >
+                      <RefreshCw size={12} /> 刷新 Frida 环境状态
+                    </button>
+                    <div className="menu-group-label">保存 / 读取探针组合</div>
+                    <div style={{ display: 'flex', gap: 4, padding: '4px 6px' }}>
+                      <input
+                        className="ui-input"
+                        style={{ flex: 1, height: 24, fontSize: 11.5 }}
+                        placeholder="组合名…"
+                        value={scriptName}
+                        onChange={(e) => setScriptName(e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        className="ui-btn sm primary"
+                        onClick={() => void savePresetGroup()}
+                      >
+                        <Save size={11} />
+                      </button>
+                    </div>
+                    {saved.map((x) => (
+                      <button
+                        type="button"
+                        key={x.name}
+                        onClick={() => {
+                          setScriptName(x.name);
+                          if (x.probes) setSelected(x.probes);
+                          setShowMore(false);
+                        }}
+                      >
+                        <span>读取：{x.name}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
             </div>
           </div>
           <textarea
             className="ui-code-editor"
-            aria-label="Frida JavaScript 脚本草稿编辑器"
+            aria-label="Frida JavaScript 脚本编辑器"
             spellCheck={false}
             value={code}
             onChange={(e) => setCode(e.target.value)}
@@ -570,7 +566,22 @@ export function FridaStudioPanel({
         </>
       )}
 
-      {/* TAB 2: Built-in Probe Library */}
+      {/* TAB 2: Live Output Events */}
+      {tab === 'events' && (
+        <div
+          style={{
+            flex: 1,
+            minHeight: 0,
+            display: 'flex',
+            flexDirection: 'column',
+            overflow: 'hidden',
+          }}
+        >
+          {children}
+        </div>
+      )}
+
+      {/* TAB 3: Built-in Probe Library */}
       {tab === 'library' && (
         <div className="probe-card-grid">
           {probes.map((p) => {
@@ -606,7 +617,7 @@ export function FridaStudioPanel({
                       setPreviewCode(p.scriptPreview);
                     }}
                   >
-                    <Eye size={12} /> 预览参考代码
+                    <Eye size={12} /> 预览
                   </button>
                   <button
                     type="button"
@@ -616,7 +627,7 @@ export function FridaStudioPanel({
                       setTab('editor');
                     }}
                   >
-                    载入编辑器
+                    载入脚本
                   </button>
                 </div>
               </div>
@@ -632,21 +643,6 @@ export function FridaStudioPanel({
               />
             </div>
           )}
-        </div>
-      )}
-
-      {/* TAB 3: Real-time Event Stream */}
-      {tab === 'events' && (
-        <div
-          style={{
-            flex: 1,
-            minHeight: 0,
-            display: 'flex',
-            flexDirection: 'column',
-            overflow: 'hidden',
-          }}
-        >
-          {children}
         </div>
       )}
     </section>

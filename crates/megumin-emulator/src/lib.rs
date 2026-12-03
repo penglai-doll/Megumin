@@ -901,21 +901,45 @@ impl Emulator {
                 .context("AVD profile unavailable")?
         };
         let runtime = &c.settings.runtime;
-        let gpu = a
+        let requested_gpu = a
             .get("gpu")
             .map(|v| v.as_str().context("GPU 模式须为字符串"))
             .transpose()?
             .unwrap_or(&runtime.emulator_gpu);
-        ensure!(RuntimeSettings::valid_gpu(gpu), "未知 GPU 模式");
+        ensure!(RuntimeSettings::valid_gpu(requested_gpu), "未知 GPU 模式");
+        // Under Windows -no-window, Android Emulator's `-gpu auto` forces 100% CPU SwiftShader/Lavapipe
+        // even when a discrete GPU is available. Prefer `-gpu host` first for smooth 60 FPS rendering,
+        // automatically falling back to `-gpu auto` if the host has no usable GPU driver.
+        let try_host_gpu =
+            cfg!(windows) && headless && requested_gpu == "auto" && a["_gpuFallback"] != true;
+        let gpu = if try_host_gpu { "host" } else { requested_gpu };
         if full {
             let ini = home.join("Megumin-Lab.ini");
-            let config = fs::read_to_string(ini)?
+            let avd_dir = fs::read_to_string(ini)?
                 .lines()
                 .find_map(|line| line.trim().strip_prefix("path="))
                 .map(PathBuf::from)
-                .unwrap_or_else(|| home.join("Megumin-Lab.avd"))
-                .join("config.ini");
-            sync_hardware(&config, runtime)?;
+                .unwrap_or_else(|| home.join("Megumin-Lab.avd"));
+            sync_hardware(&avd_dir.join("config.ini"), runtime)?;
+            // Clean stale AVD lock files left behind by a previously crashed QEMU process
+            // only when no online emulator is currently running Megumin-Lab.
+            let lab_running = if let Ok(devs) = megumin_dynamic::adb::AdbClient::default().devices().await {
+                let mut found = false;
+                for d in devs.iter().filter(|d| d.status == "online" && d.id.starts_with("emulator-")) {
+                    if avd_name(c, &d.id).await.ok().as_deref() == Some("Megumin-Lab") {
+                        found = true;
+                        break;
+                    }
+                }
+                found
+            } else {
+                false
+            };
+            if !lab_running {
+                let _ = fs::remove_dir_all(avd_dir.join("hardware-qemu.ini.lock"));
+                let _ = fs::remove_file(avd_dir.join("hardware-qemu.ini.lock"));
+                let _ = fs::remove_file(avd_dir.join("multiinstance.lock"));
+            }
         }
         let root = sdk(c, full).context("Android emulator runtime unavailable")?;
         let bin = root.join("emulator").join(executable("emulator"));
@@ -994,10 +1018,15 @@ impl Emulator {
         };
         #[cfg(not(windows))]
         let mut proc = cmd.spawn()?;
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
         if proc.try_wait()?.is_some() {
             #[cfg(windows)]
             drop(job);
+            if try_host_gpu {
+                let mut fallback = a.clone();
+                fallback["_gpuFallback"] = json!(true);
+                return Box::pin(self.launch(c, &fallback, snapshot)).await;
+            }
             if ready {
                 let mut cold = a.clone();
                 cold["coldBoot"] = json!(true);
@@ -1150,21 +1179,31 @@ impl Emulator {
                 .filter(|d| d.status == "online" && d.id.starts_with("emulator-"))
             {
                 if avd_name(c, &d.id).await.as_deref().is_ok_and(|n| n == name) {
-                    if name == "Megumin-Lab" && bundle(c).is_some() {
-                        let token = self.owned.lock().await.get_mut(&d.id).and_then(|g| {
-                            matches!(g.child.try_wait(), Ok(None)).then(|| g.token.clone())
-                        });
-                        if token.is_none()
-                            || adbcmd(c, Some(&d.id), &["shell", "getprop", "qemu.megumin.owner"])
-                                .await
-                                .ok()
-                                != token
-                        {
-                            continue;
-                        }
-                    }
                     existing = Some(d.id.clone());
                     break;
+                }
+            }
+            if a["coldBoot"] == true
+                && let Some(stale) = existing.take()
+            {
+                if let Some(mut guest) = self.owned.lock().await.remove(&stale) {
+                    let _ = Self::close_guest(c, &stale, &mut guest).await;
+                } else {
+                    let _ = adbcmd(c, Some(&stale), &["emu", "kill"]).await;
+                }
+                if let Some(port) = stale
+                    .strip_prefix("emulator-")
+                    .and_then(|s| s.parse::<u16>().ok())
+                {
+                    for _ in 0..40 {
+                        if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    }
                 }
             }
             Some(name)
@@ -1245,8 +1284,13 @@ impl Emulator {
             let lab = profile.as_deref() == Some("Megumin-Lab");
             let port = free_console(lab)?;
             let serial = format!("emulator-{port}");
-            let opts =
-                json!({"profile":profile,"port":port,"headless":true,"httpProxy":http_proxy});
+            let opts = json!({
+                "profile": profile,
+                "port": port,
+                "headless": true,
+                "httpProxy": http_proxy,
+                "coldBoot": a["coldBoot"] == true
+            });
             let boot = self.launch(c, &opts, None).await?;
             if boot["snapshotFallback"] == true {
                 steps.push(json!({"id":"coldBootFallback","ok":true}));
@@ -1616,7 +1660,7 @@ impl MeguminPlugin for Emulator {
         let d = json!({"deviceId":s});
         [
             ("setup_sandbox","一键配置沙箱环境（Root、系统 CA、Frida 与端口转发）","DynamicInstrument",d.clone(),vec!["deviceId"]),
-            ("quick_launch","启动模拟器、自动配齐环境并安装运行当前 APK","DynamicInstrument",json!({"deviceId":s,"profile":s,"workspaceId":s,"httpProxy":s,"startProxy":{"type":"boolean"},"autoSetup":{"type":"boolean"}}),vec![]),
+            ("quick_launch","启动模拟器、自动配齐环境并安装运行当前 APK","DynamicInstrument",json!({"deviceId":s,"profile":s,"workspaceId":s,"httpProxy":s,"startProxy":{"type":"boolean"},"autoSetup":{"type":"boolean"},"coldBoot":{"type":"boolean"}}),vec![]),
             ("app_action","管理设备应用","DynamicInstrument",json!({"deviceId":s,"action":s,"workspaceId":s,"packageName":s}),vec!["deviceId","action"]),
             (
                 "detect",
@@ -1721,6 +1765,23 @@ impl MeguminPlugin for Emulator {
                     json!({"arch":std::env::consts::ARCH,"os":std::env::consts::OS,"sdk":sdk,"adb":adb(c).ok(),"freeBytes":available(&self.state),"acceleration":accel}),
                 );
             }
+            "emulator.app_action" => {
+                let result = app_action(c, string_arg(&a, "deviceId")?, &a).await?;
+                emit(&c.events, "emulator.progress", json!({"step":id,"status":"complete"}));
+                return Ok(result);
+            }
+            "emulator.stop" => {
+                let serial = string_arg(&a, "deviceId")?;
+                let profile = avd_name(c, serial).await.unwrap_or_else(|_| serial.into());
+                let result = if let Some(mut guest) = self.owned.lock().await.remove(serial) {
+                    Self::close_guest(c, serial, &mut guest).await?;
+                    "OK".to_owned()
+                } else {
+                    adbcmd(c, Some(serial), &["emu", "kill"]).await?
+                };
+                emit(&c.events, "emulator.progress", json!({"step":id,"status":"complete"}));
+                return Ok(json!({"profile":profile,"result":result}));
+            }
             _ => {}
         }
         let _lock = self.change.lock().await;
@@ -1733,7 +1794,6 @@ impl MeguminPlugin for Emulator {
                 json!({"address":addr,"result":out})
             }
             "emulator.quick_launch"=>self.quick_launch(c,&a).await?,
-            "emulator.app_action"=>app_action(c,string_arg(&a,"deviceId")?,&a).await?,
             "emulator.launch" => self.launch(c, &a, None).await?,
             "emulator.download" => {
                 assets::download(
@@ -1745,14 +1805,10 @@ impl MeguminPlugin for Emulator {
                 .await?
             }
             "emulator.provision" => self.provision(c, &a).await?,
-            "emulator.stop" | "emulator.snapshot" => {
+            "emulator.snapshot" => {
                 let serial = string_arg(&a, "deviceId")?;
                 let profile = avd_name(c, serial).await?;
-                if id == "emulator.stop" {
-                    json!({"profile":profile,"result":adbcmd(c,Some(serial),&["emu","kill"]).await?})
-                } else {
-                    self.snapshot(c, serial, &profile, &a).await?
-                }
+                self.snapshot(c, serial, &profile, &a).await?
             }
             _ => bail!("unknown emulator operation"),
         };

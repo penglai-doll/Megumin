@@ -235,7 +235,7 @@ impl MeguminPlugin for Monitor {
             "sysmon.dump_activity_stack" => format!("dumpsys activity package {}", s.package_name),
             "sysmon.list_sandbox_files" => {
                 root_fallback = Some(format!(
-                    "cd /data/data/{} && find . -type f -exec stat -c '%s|%Y|%A|%n' {{}} \\;",
+                    "for d in /data/data/{0} /data/user_de/0/{0}; do [ -d \"$d\" ] && (cd \"$d\" && find . -type f -exec stat -c '%s|%Y|%A|%n' {{}} \\;); done | sort -u",
                     s.package_name
                 ));
                 format!(
@@ -249,7 +249,10 @@ impl MeguminPlugin for Monitor {
                     identifier(name) && name.ends_with(".xml"),
                     "invalid preference file"
                 );
-                root_fallback = Some(format!("cat /data/data/{}/shared_prefs/{name}", s.package_name));
+                root_fallback = Some(format!(
+                    "cat /data/data/{0}/shared_prefs/{1} 2>/dev/null || cat /data/user_de/0/{0}/shared_prefs/{1}",
+                    s.package_name, name
+                ));
                 format!("run-as {} cat shared_prefs/{name}", s.package_name)
             }
             "sysmon.query_sqlite" => {
@@ -306,8 +309,8 @@ impl MeguminPlugin for Monitor {
                 }
                 let query = query.replace('\'', "'\\''");
                 root_fallback = Some(format!(
-                    "sqlite3 -readonly -header -csv /data/data/{}/databases/{name} '{query}'",
-                    s.package_name
+                    "db=/data/data/{0}/databases/{1}; [ -f \"$db\" ] || db=/data/user_de/0/{0}/databases/{1}; sqlite3 -readonly -header -csv \"$db\" '{query}'",
+                    s.package_name, name
                 ));
                 format!(
                     "run-as {} sqlite3 -readonly -header -csv databases/{name} '{query}'",
@@ -326,7 +329,8 @@ impl MeguminPlugin for Monitor {
             result => result?,
         };
         let needs_root_fallback = text.trim_start().starts_with("run-as:")
-            || (id == "inspector.list_modules" && text.trim().is_empty());
+            || (matches!(id, "inspector.list_modules" | "sysmon.list_sandbox_files")
+                && text.trim().is_empty());
         if needs_root_fallback {
             if let Some(root_cmd) = root_fallback {
                 if let Ok(elevated) = adb.shell_root(&s.device_id, &root_cmd).await {

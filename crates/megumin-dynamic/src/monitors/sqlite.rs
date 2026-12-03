@@ -40,13 +40,9 @@ async fn inventory_with_mode(
     adb: &AdbClient,
     s: &DynamicSessionInfo,
     name: &str,
-    use_root: bool,
-) -> Result<(Vec<(String, u64, String)>, bool)> {
-    let dir_prefix = if use_root {
-        format!("/data/data/{}/databases", s.package_name)
-    } else {
-        "databases".to_owned()
-    };
+    root_dir: Option<&str>,
+) -> Result<(Vec<(String, u64, String)>, Option<String>)> {
+    let dir_prefix = root_dir.unwrap_or("databases");
     let script = format!(
         r#"cd {dir_prefix} || exit 1
 for f in {name} {name}-wal {name}-shm {name}-journal; do
@@ -60,7 +56,7 @@ for f in {name} {name}-wal {name}-shm {name}-journal; do
 done
 echo DONE"#
     );
-    let out = if use_root {
+    let out = if root_dir.is_some() {
         adb.shell_root(&s.device_id, &script).await?
     } else {
         adb.shell(
@@ -69,8 +65,15 @@ echo DONE"#
         )
         .await?
     };
-    if !use_root && (out.contains("not debuggable") || out.trim_start().starts_with("run-as:")) {
-        return Box::pin(inventory_with_mode(adb, s, name, true)).await;
+    if root_dir.is_none()
+        && (out.contains("not debuggable") || out.trim_start().starts_with("run-as:"))
+    {
+        let primary = format!("/data/data/{}/databases", s.package_name);
+        if let Ok(found) = Box::pin(inventory_with_mode(adb, s, name, Some(&primary))).await {
+            return Ok(found);
+        }
+        let de = format!("/data/user_de/0/{}/databases", s.package_name);
+        return Box::pin(inventory_with_mode(adb, s, name, Some(&de))).await;
     }
     ensure!(
         !out.contains("not debuggable"),
@@ -107,7 +110,7 @@ echo DONE"#
             .is_some_and(|(f, n, _)| f == name && *n >= 100),
         "数据库不存在或文件头不完整"
     );
-    Ok((files, use_root))
+    Ok((files, root_dir.map(str::to_owned)))
 }
 
 pub(super) async fn query_copy(
@@ -117,23 +120,22 @@ pub(super) async fn query_copy(
     query: String,
 ) -> Result<Value> {
     let dir = tempfile::tempdir()?;
-    let (files, use_root) = inventory_with_mode(adb, s, name, false).await?;
-    let adbd_is_root = if use_root {
+    let (files, root_dir) = inventory_with_mode(adb, s, name, None).await?;
+    let adbd_is_root = if root_dir.is_some() {
         adb.is_root(&s.device_id).await
     } else {
         false
     };
     for (file, size, expected_hash) in &files {
         use sha2::{Digest, Sha256};
-        let exec_cmd = if !use_root {
-            format!("exec:run-as {} cat databases/{file}", s.package_name)
-        } else if adbd_is_root {
-            format!("exec:cat /data/data/{}/databases/{file}", s.package_name)
+        let exec_cmd = if let Some(ref base_dir) = root_dir {
+            if adbd_is_root {
+                format!("exec:cat {base_dir}/{file}")
+            } else {
+                format!("exec:su -c 'cat {base_dir}/{file}'")
+            }
         } else {
-            format!(
-                "exec:su -c 'cat /data/data/{}/databases/{file}'",
-                s.package_name
-            )
+            format!("exec:run-as {} cat databases/{file}", s.package_name)
         };
         let mut stream = adb
             .service(Some(&s.device_id), &exec_cmd)
@@ -174,7 +176,7 @@ pub(super) async fn query_copy(
         .context("复制数据库超时")??;
     }
     ensure!(
-        inventory_with_mode(adb, s, name, use_root).await?.0 == files,
+        inventory_with_mode(adb, s, name, root_dir.as_deref()).await?.0 == files,
         "数据库在复制期间发生变化，请稍后重试"
     );
     tokio::task::spawn_blocking(move || read(&dir.path().join("data.db"), &query)).await?

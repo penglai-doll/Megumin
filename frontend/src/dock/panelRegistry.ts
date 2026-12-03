@@ -25,4 +25,6 @@ export interface PanelSpec {
 }
 export interface DockHandle {
   open: (kind: PanelKind, target?: string, reuse?: boolean) => void;
+  reset?: () => void;
+  quad?: () => void;
 }

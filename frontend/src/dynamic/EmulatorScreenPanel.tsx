@@ -20,11 +20,10 @@ import {
   RotateCcw,
   RotateCw,
   Send,
+  Settings2,
   Smartphone,
   Square,
   Upload,
-  Volume1,
-  Volume2,
 } from 'lucide-react';
 import { usePrefs, type ScreenStreamMode } from '../settings';
 import { useObservation, download } from './controls';
@@ -97,15 +96,20 @@ export function EmulatorScreenPanel({
   const [busy, wait] = useState(false);
   const [refreshId, reconnect] = useState(0);
   const [frame, setFrame] = useState(false);
+  const [reconnecting, setReconnecting] = useState(false);
   const [fps, setFps] = useState(0);
   const [dims, setDims] = useState<{ w: number; h: number } | null>(null);
   const deviceDimsRef = useRef<{ w: number; h: number } | null>(null);
   const [kbFocused, setKbFocused] = useState(false);
+  const [showTextBar, setShowTextBar] = useState(false);
+  const [showMoreMenu, setShowMoreMenu] = useState(false);
   const [textInput, setTextInput] = useState('');
   const [ripple, setRipple] = useState<{ x: number; y: number; id: number } | null>(null);
+  const [bundledSandbox, setBundledSandbox] = useState(false);
 
   const canvas = useRef<HTMLCanvasElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
   const finger = useRef<{ x: number; y: number; t: number } | null>(null);
   const keyBuf = useRef('');
   const keyTimer = useRef<number | undefined>(undefined);
@@ -114,7 +118,23 @@ export function EmulatorScreenPanel({
     setStreamMode(preferredMode);
   }, [preferredMode]);
 
-  const [bundledSandbox, setBundledSandbox] = useState(false);
+  useEffect(() => {
+    if (!showMoreMenu) return;
+    const onDown = (e: globalThis.PointerEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setShowMoreMenu(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowMoreMenu(false);
+    };
+    document.addEventListener('pointerdown', onDown, true);
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      document.removeEventListener('pointerdown', onDown, true);
+      window.removeEventListener('keydown', onKey, true);
+    };
+  }, [showMoreMenu]);
 
   useEffect(() => {
     let mounted = true;
@@ -123,14 +143,11 @@ export function EmulatorScreenPanel({
         if (mounted) {
           const list = v.profiles || [];
           setBundledSandbox(Boolean(v.bundled));
-          // Put Megumin-Lab first when available so zero-config picks the dedicated sandbox
           const sorted = list.includes('Megumin-Lab')
             ? ['Megumin-Lab', ...list.filter((n) => n !== 'Megumin-Lab')]
             : list;
           available(sorted);
-          pick((old) =>
-            sorted.includes(old) ? old : sorted[0] || ''
-          );
+          pick((old) => (sorted.includes(old) ? old : sorted[0] || ''));
         }
       })
       .catch(() => {});
@@ -140,13 +157,14 @@ export function EmulatorScreenPanel({
   }, [invoke, refreshId]);
 
   const hasDevice = Boolean(device) && !device.startsWith('sim-');
-
   const screenMaxSize = settings.runtime.screenMaxSize ?? 720;
   const screenBitrateMbps = settings.runtime.screenBitrateMbps ?? 4;
 
+  // Resilient WebSocket display stream with automatic silent reconnect
   useEffect(() => {
     let live = true;
     setFrame(false);
+    setReconnecting(false);
     setFps(0);
     setDims(null);
     deviceDimsRef.current = null;
@@ -160,15 +178,9 @@ export function EmulatorScreenPanel({
     const requestedMode: ScreenStreamMode =
       streamMode === 'h264' && !webCodecsOk ? 'mjpeg' : streamMode;
 
-    const ws = new WebSocket(
-      client.baseUrl.replace(/^http/, 'ws') +
-        '/ws/screen/' +
-        encodeURIComponent(device) +
-        '?mode=' +
-        encodeURIComponent(requestedMode)
-    );
-    ws.binaryType = 'arraybuffer';
-
+    let ws: WebSocket | null = null;
+    let retryTimer: number | undefined;
+    let retryDelay = 900;
     let drawing = false;
     let frameCount = 0;
     let decoder: VideoDecoder | null = null;
@@ -194,24 +206,40 @@ export function EmulatorScreenPanel({
       c.getContext('2d')?.drawImage(src, 0, 0);
       frameCount++;
       setFrame(true);
+      setReconnecting(false);
+    };
+
+    const closeDecoder = () => {
+      try {
+        decoder?.close();
+      } catch {
+        // ignore close error
+      }
+      decoder = null;
+      decoderConfigured = false;
+      gotKeyframe = false;
     };
 
     const ensureDecoder = (spsChunk: Uint8Array): boolean => {
       if (!webCodecsOk) return false;
       if (decoder && decoder.state === 'configured') return true;
       try {
-        decoder?.close();
+        closeDecoder();
         decoder = new VideoDecoder({
           output: (vf) => {
             try {
-              drawSource(vf, vf.displayWidth || vf.codedWidth, vf.displayHeight || vf.codedHeight);
+              drawSource(
+                vf,
+                vf.displayWidth || vf.codedWidth,
+                vf.displayHeight || vf.codedHeight
+              );
             } finally {
               vf.close();
             }
           },
           error: () => {
             if (live && streamMode === 'h264') {
-              message('H.264 硬件解码回退为 JPEG 高速流');
+              message('H.264 解码异常，已自动切换 JPEG 流');
               setStreamMode('mjpeg');
             }
           },
@@ -224,135 +252,157 @@ export function EmulatorScreenPanel({
         return true;
       } catch {
         if (live && streamMode === 'h264') {
-          message('当前 WebView 不支持该 H.264 Profile，已自动切换 JPEG 流');
           setStreamMode('mjpeg');
         }
         return false;
       }
     };
 
-    ws.onmessage = async (e) => {
+    const connect = () => {
       if (!live) return;
-      if (typeof e.data === 'string') {
-        try {
-          const parsed = JSON.parse(e.data) as {
-            type?: string;
-            mode?: string;
-            width?: number;
-            height?: number;
-            deviceWidth?: number;
-            deviceHeight?: number;
-            message?: string;
-            error?: string;
-          };
-          if (parsed.type === 'meta') {
-            if (parsed.mode) setActiveMode(parsed.mode);
-            if (parsed.deviceWidth && parsed.deviceHeight) {
-              deviceDimsRef.current = {
-                w: parsed.deviceWidth,
-                h: parsed.deviceHeight,
-              };
-            } else if (parsed.width && parsed.height) {
-              deviceDimsRef.current = {
-                w: parsed.width,
-                h: parsed.height,
-              };
-            }
-            if (parsed.width && parsed.height) {
-              setDims({ w: parsed.width, h: parsed.height });
-            }
-            message('');
-            return;
-          }
-          if (parsed.type === 'error' && (parsed.error || parsed.message)) {
-            message(parsed.error || parsed.message || '');
-            return;
-          }
-        } catch {
-          message(e.data);
-        }
-        return;
-      }
+      closeDecoder();
+      drawing = false;
+      const sock = new WebSocket(
+        client.baseUrl.replace(/^http/, 'ws') +
+          '/ws/screen/' +
+          encodeURIComponent(device) +
+          '?mode=' +
+          encodeURIComponent(requestedMode)
+      );
+      ws = sock;
+      sock.binaryType = 'arraybuffer';
 
-      const buf = new Uint8Array(e.data as ArrayBuffer);
-      if (buf.length < 2) return;
-      const tag = buf[0];
+      sock.onopen = () => {
+        if (!live) return;
+        retryDelay = 900;
+      };
 
-      // 0x01 = H.264 keyframe/SPS+PPS+IDR, 0x02 = H.264 delta
-      if (tag === 0x01 || tag === 0x02) {
-        const nal = buf.subarray(1);
-        if (tag === 0x01) {
-          if (!ensureDecoder(nal)) return;
-          gotKeyframe = true;
-        }
-        if (!decoderConfigured || !gotKeyframe || !decoder || decoder.state !== 'configured') {
+      sock.onmessage = async (e) => {
+        if (!live || sock !== ws) return;
+        if (typeof e.data === 'string') {
+          try {
+            const parsed = JSON.parse(e.data) as {
+              type?: string;
+              mode?: string;
+              width?: number;
+              height?: number;
+              deviceWidth?: number;
+              deviceHeight?: number;
+              message?: string;
+              error?: string;
+            };
+            if (parsed.type === 'meta') {
+              if (parsed.mode) setActiveMode(parsed.mode);
+              if (parsed.deviceWidth && parsed.deviceHeight) {
+                deviceDimsRef.current = {
+                  w: parsed.deviceWidth,
+                  h: parsed.deviceHeight,
+                };
+              } else if (parsed.width && parsed.height) {
+                deviceDimsRef.current = {
+                  w: parsed.width,
+                  h: parsed.height,
+                };
+              }
+              if (parsed.width && parsed.height) {
+                setDims({ w: parsed.width, h: parsed.height });
+              }
+              setReconnecting(false);
+              message('');
+              return;
+            }
+            if (parsed.type === 'error' && (parsed.error || parsed.message)) {
+              message(parsed.error || parsed.message || '');
+              return;
+            }
+          } catch {
+            message(e.data);
+          }
           return;
         }
-        if (decoder.decodeQueueSize > 8 && tag === 0x02) {
-          return; // drop lagging delta frames to stay low-latency
-        }
-        try {
-          decoder.decode(
-            new EncodedVideoChunk({
-              type: tag === 0x01 ? 'key' : 'delta',
-              timestamp: chunkIndex++ * 33_333,
-              data: nal,
-            })
-          );
-        } catch {
-          if (live && streamMode === 'h264') {
-            setStreamMode('mjpeg');
+
+        const buf = new Uint8Array(e.data as ArrayBuffer);
+        if (buf.length < 2) return;
+        const tag = buf[0];
+
+        if (tag === 0x01 || tag === 0x02) {
+          const nal = buf.subarray(1);
+          if (tag === 0x01) {
+            if (!ensureDecoder(nal)) return;
+            gotKeyframe = true;
           }
+          if (
+            !decoderConfigured ||
+            !gotKeyframe ||
+            !decoder ||
+            decoder.state !== 'configured'
+          ) {
+            return;
+          }
+          if (decoder.decodeQueueSize > 6 && tag === 0x02) {
+            return;
+          }
+          try {
+            decoder.decode(
+              new EncodedVideoChunk({
+                type: tag === 0x01 ? 'key' : 'delta',
+                timestamp: chunkIndex++ * 33_333,
+                data: nal,
+              })
+            );
+          } catch {
+            if (live && streamMode === 'h264') {
+              setStreamMode('mjpeg');
+            }
+          }
+          return;
         }
-        return;
-      }
 
-      // Image frame: 0x03 JPEG, 0x04 PNG, or raw JPEG/PNG backwards compat
-      if (drawing) return;
-      drawing = true;
-      try {
-        let blob: Blob;
-        if (tag === 0x03) {
-          blob = new Blob([buf.subarray(1)], { type: 'image/jpeg' });
-        } else if (tag === 0x04) {
-          blob = new Blob([buf.subarray(1)], { type: 'image/png' });
-        } else if (buf[0] === 0xff && buf[1] === 0xd8) {
-          blob = new Blob([buf], { type: 'image/jpeg' });
-        } else {
-          blob = new Blob([buf], { type: 'image/png' });
-        }
-        const bmp = await createImageBitmap(blob);
+        if (drawing) return;
+        drawing = true;
         try {
-          drawSource(bmp, bmp.width, bmp.height);
+          let blob: Blob;
+          if (tag === 0x03) {
+            blob = new Blob([buf.subarray(1)], { type: 'image/jpeg' });
+          } else if (tag === 0x04) {
+            blob = new Blob([buf.subarray(1)], { type: 'image/png' });
+          } else if (buf[0] === 0xff && buf[1] === 0xd8) {
+            blob = new Blob([buf], { type: 'image/jpeg' });
+          } else {
+            blob = new Blob([buf], { type: 'image/png' });
+          }
+          const bmp = await createImageBitmap(blob);
+          try {
+            drawSource(bmp, bmp.width, bmp.height);
+          } finally {
+            bmp.close();
+          }
+        } catch (err) {
+          if (live) message(String(err));
         } finally {
-          bmp.close();
+          drawing = false;
         }
-      } catch (err) {
-        if (live) message(String(err));
-      } finally {
-        drawing = false;
-      }
+      };
+
+      sock.onclose = () => {
+        if (!live || sock !== ws) return;
+        setFps(0);
+        setReconnecting(true);
+        retryTimer = window.setTimeout(() => {
+          retryDelay = Math.min(Math.round(retryDelay * 1.4), 3500);
+          connect();
+        }, retryDelay);
+      };
     };
 
-    ws.onerror = () => {
-      if (live) message('投屏流连接中断，点击刷新可重连');
-    };
-    ws.onclose = () => {
-      if (live) {
-        setFrame(false);
-        setFps(0);
-      }
-    };
+    connect();
 
     return () => {
       live = false;
       window.clearInterval(fpsTimer);
-      try {
-        decoder?.close();
-      } catch {
-        // ignore close error
-      }
-      ws.close();
+      if (retryTimer !== undefined) window.clearTimeout(retryTimer);
+      closeDecoder();
+      ws?.close();
     };
   }, [client, device, hasDevice, streamMode, refreshId, screenMaxSize, screenBitrateMbps]);
 
@@ -384,7 +434,6 @@ export function EmulatorScreenPanel({
 
   function handleCanvasKeyDown(e: ReactKeyboardEvent<HTMLCanvasElement>) {
     if (!hasDevice) return;
-    // Allow Ctrl+V / Cmd+V paste directly into emulator input field
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
       e.preventDefault();
       e.stopPropagation();
@@ -400,7 +449,6 @@ export function EmulatorScreenPanel({
         .catch((err) => message(err instanceof Error ? err.message : String(err)));
       return;
     }
-    // Don't swallow global app shortcuts like Ctrl+K, Ctrl+Shift+F, Ctrl+,
     if (e.ctrlKey || e.metaKey || e.altKey) return;
 
     const specialMap: Record<string, string> = {
@@ -456,7 +504,6 @@ export function EmulatorScreenPanel({
     const cx = (e.clientX - r.left - (r.width - c.width * scale) / 2) / scale;
     const cy = (e.clientY - r.top - (r.height - c.height * scale) / 2) / scale;
     if (cx < 0 || cy < 0 || cx >= c.width || cy >= c.height) return null;
-    // Map canvas stream coordinates back to physical Android display coordinates
     const phys = deviceDimsRef.current;
     const physW = phys && phys.w > 0 ? phys.w : c.width;
     const physH = phys && phys.h > 0 ? phys.h : c.height;
@@ -493,13 +540,13 @@ export function EmulatorScreenPanel({
     }).catch((err) => message(err instanceof Error ? err.message : String(err)));
   }
 
-  async function launch(onDevice: boolean, startProxy = false) {
+  async function launch(onDevice: boolean, startProxy = true, coldBoot = false) {
     message(
-      onDevice
-        ? '正在安装并启动当前 APK…'
-        : startProxy
-          ? `正在启动 ${profile || 'Megumin-Lab'} 专属沙箱并联动抓包…`
-          : `正在启动 ${profile || 'Megumin-Lab'} 模拟器并等待系统就绪…`
+      coldBoot
+        ? '正在冷启动重启模拟器…'
+        : onDevice
+          ? '正在安装并启动当前 APK…'
+          : `正在启动 ${profile || 'Megumin-Lab'} 沙箱并自动配齐环境…`
     );
     const result = await client.requestJson<{
       deviceId: string;
@@ -512,24 +559,31 @@ export function EmulatorScreenPanel({
       method: 'POST',
       body: JSON.stringify(
         onDevice
-          ? { deviceId: device, workspaceId: workspace || undefined, startProxy }
+          ? {
+              deviceId: device,
+              workspaceId: workspace || undefined,
+              startProxy,
+              autoSetup: true,
+            }
           : {
               profile: profile || undefined,
               workspaceId: workspace || undefined,
               startProxy,
+              autoSetup: true,
+              coldBoot,
             }
       ),
     });
     refresh();
     choose(result.deviceId);
     reconnect((n) => n + 1);
-    const proxyHint = result.proxyPort ? `（代理端口 :${result.proxyPort} 已联动）` : '';
+    const proxyHint = result.proxyPort ? ` · 抓包 :${result.proxyPort}` : '';
     message(
       result.launchError ||
         result.warning ||
         (result.installed
           ? `APK 已安装并启动${proxyHint}`
-          : `模拟器已启动就绪${proxyHint}`)
+          : `沙箱 ${result.deviceId} 已就绪${proxyHint}`)
     );
   }
 
@@ -551,7 +605,7 @@ export function EmulatorScreenPanel({
     await run(async () => {
       await send('/api/dynamic/input', { action: 'text', text });
       setTextInput('');
-      message('已发送文本到设备');
+      message('已输入文本');
     });
   }
 
@@ -562,44 +616,28 @@ export function EmulatorScreenPanel({
 
   return (
     <section className="d-screen">
-      {/* Top Device & Stream Mode Bar */}
-      <div className="d-bar">
+      {/* Slim Phone Header */}
+      <div className="d-bar" style={{ gap: 6 }}>
         <Smartphone size={14} style={{ color: 'var(--accent)', flexShrink: 0 }} />
         <select
           className="ui-select"
-          aria-label="投屏设备"
+          aria-label="选择设备"
           value={device}
           onChange={(e) => choose(e.target.value)}
-          style={{ flex: 1, minWidth: 96 }}
+          style={{ flex: 1, minWidth: 90, height: 26 }}
         >
-          {!devices.length && <option value="">未检测到设备</option>}
+          {!devices.length && <option value="">未连接设备</option>}
           {devices.map((d) => (
             <option key={d.id} value={d.id}>
-              {d.name} ({d.id})
+              {d.id.startsWith('emulator-') ? `${d.id} · ${d.name}` : d.name}
             </option>
           ))}
         </select>
 
-        <div className="seg-tabs compact" title="切换实时投屏串流引擎">
-          {(['h264', 'mjpeg', 'png'] as ScreenStreamMode[]).map((m) => (
-            <button
-              type="button"
-              key={m}
-              aria-pressed={streamMode === m}
-              onClick={() => {
-                setStreamMode(m);
-                reconnect((n) => n + 1);
-              }}
-            >
-              {MODE_LABELS[m]}
-            </button>
-          ))}
-        </div>
-
         <button
           type="button"
           className="ui-btn sm icon-only"
-          title="刷新设备并重连画面"
+          title="刷新并重连画面"
           onClick={() => {
             refresh();
             reconnect((n) => n + 1);
@@ -607,6 +645,90 @@ export function EmulatorScreenPanel({
         >
           <RotateCcw size={13} />
         </button>
+
+        <div className="dock-menu-anchor" ref={menuRef}>
+          <button
+            type="button"
+            className="ui-btn sm icon-only"
+            title="投屏与模拟器选项"
+            aria-expanded={showMoreMenu}
+            onClick={() => setShowMoreMenu((v) => !v)}
+          >
+            <Settings2 size={13} />
+          </button>
+          {showMoreMenu && (
+            <div className="dock-menu align-right" style={{ minWidth: 210 }}>
+              <div className="menu-group-label">投屏流模式</div>
+              {(['h264', 'mjpeg', 'png'] as ScreenStreamMode[]).map((m) => (
+                <button
+                  type="button"
+                  key={m}
+                  onClick={() => {
+                    setStreamMode(m);
+                    reconnect((n) => n + 1);
+                    setShowMoreMenu(false);
+                  }}
+                >
+                  <span>
+                    {m === 'h264'
+                      ? 'H.264 流畅流（推荐）'
+                      : m === 'mjpeg'
+                        ? 'JPEG 兼容高速流'
+                        : 'PNG 无损帧流'}
+                  </span>
+                  {streamMode === m && <small style={{ color: 'var(--accent)' }}>✓</small>}
+                </button>
+              ))}
+              {profiles.length > 0 && (
+                <>
+                  <div className="menu-group-label">启动指定模拟器</div>
+                  {profiles.map((pName) => (
+                    <button
+                      type="button"
+                      key={pName}
+                      onClick={() => {
+                        pick(pName);
+                        setShowMoreMenu(false);
+                        void run(() => launch(false, true, false));
+                      }}
+                    >
+                      <span>{pName === 'Megumin-Lab' ? 'Megumin-Lab (内置)' : pName}</span>
+                      <small>启动</small>
+                    </button>
+                  ))}
+                </>
+              )}
+              {hasDevice && device.startsWith('emulator-') && (
+                <>
+                  <div className="menu-group-label">卡顿恢复</div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowMoreMenu(false);
+                      void run(() => launch(false, true, true));
+                    }}
+                  >
+                    <span>冷启动重启模拟器</span>
+                    <small>解卡</small>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowMoreMenu(false);
+                      void run(async () => {
+                        await invoke('emulator.stop', { deviceId: device });
+                        refresh();
+                        message(`已关闭 ${device}`);
+                      });
+                    }}
+                  >
+                    <span style={{ color: 'var(--danger)' }}>关闭当前模拟器</span>
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Live Screen Stage */}
@@ -619,7 +741,7 @@ export function EmulatorScreenPanel({
             [
               {
                 id: 'scr-shot',
-                label: '保存当前设备截图 (PNG)',
+                label: '保存设备截图 (PNG)',
                 icon: <Camera size={13} />,
                 disabled: !frame,
                 onSelect: () =>
@@ -629,18 +751,27 @@ export function EmulatorScreenPanel({
               },
               {
                 id: 'scr-reconnect',
-                label: '重新连接投屏流',
+                label: '重连画面流',
                 icon: <RotateCcw size={13} />,
                 disabled: !hasDevice,
                 onSelect: () => reconnect((n) => n + 1),
               },
+              ...(hasDevice && device.startsWith('emulator-')
+                ? [
+                    {
+                      id: 'scr-cold-reboot',
+                      label: '冷启动重启模拟器（卡顿恢复）',
+                      icon: <RefreshCw size={13} />,
+                      onSelect: () => void run(() => launch(false, true, true)),
+                    },
+                  ]
+                : []),
               { type: 'separator', id: 'sep-scr-mode' },
-              { type: 'header', id: 'hdr-scr-mode', label: '投屏画质流' },
               ...(
                 [
-                  ['h264', 'H.264 硬件流畅流 (推荐)'],
-                  ['mjpeg', 'JPEG 兼容高速流'],
-                  ['png', 'PNG 逐帧无损流'],
+                  ['h264', 'H.264 流畅流'],
+                  ['mjpeg', 'JPEG 兼容流'],
+                  ['png', 'PNG 无损流'],
                 ] as [ScreenStreamMode, string][]
               ).map(([m, label]) => ({
                 id: 'scr-mode-' + m,
@@ -649,31 +780,23 @@ export function EmulatorScreenPanel({
                 onSelect: () => setStreamMode(m),
               })),
               { type: 'separator', id: 'sep-scr-keys' },
-              { type: 'header', id: 'hdr-scr-keys', label: '设备导航与按键' },
               {
                 id: 'scr-back',
-                label: '返回上一页 (Back)',
+                label: '返回 (Back)',
                 icon: <ArrowLeft size={13} />,
                 disabled: !hasDevice,
                 onSelect: () => sendKey('back'),
               },
               {
                 id: 'scr-home',
-                label: '回到主屏幕 (Home)',
+                label: '主屏幕 (Home)',
                 icon: <Home size={13} />,
                 disabled: !hasDevice,
                 onSelect: () => sendKey('home'),
               },
               {
-                id: 'scr-recent',
-                label: '多任务切换 (Recents)',
-                icon: <Layers size={13} />,
-                disabled: !hasDevice,
-                onSelect: () => sendKey('recent'),
-              },
-              {
                 id: 'scr-rotate',
-                label: '旋转横竖屏',
+                label: '旋转屏幕',
                 icon: <RotateCw size={13} />,
                 disabled: !hasDevice,
                 onSelect: () => sendKey('rotate'),
@@ -685,44 +808,15 @@ export function EmulatorScreenPanel({
                 disabled: !hasDevice,
                 onSelect: () => sendKey('notifications'),
               },
-              ...(hasDevice && (workspace || pkg)
-                ? [
-                    { type: 'separator' as const, id: 'sep-scr-app' },
-                    {
-                      id: 'scr-app-launch',
-                      label: `启动应用${pkg ? ` (${pkg})` : ''}`,
-                      icon: <Play size={13} />,
-                      onSelect: () =>
-                        void run(() => appAction('launch', '已直接启动应用')),
-                    },
-                    {
-                      id: 'scr-app-restart',
-                      label: '重启应用 (应用代理更改)',
-                      icon: <RefreshCw size={13} />,
-                      onSelect: () =>
-                        void run(() => appAction('restart', '已重启当前应用')),
-                    },
-                    {
-                      id: 'scr-app-stop',
-                      label: '强制停止应用',
-                      icon: <Square size={12} />,
-                      danger: true,
-                      onSelect: () =>
-                        void run(() =>
-                          appAction('force_stop', '当前应用已强停')
-                        ),
-                    },
-                  ]
-                : []),
             ],
-            hasDevice ? `设备投屏 · ${device}` : '模拟器投屏'
+            hasDevice ? `设备投屏 · ${device}` : '模拟器屏幕'
           );
         }}
       >
         <canvas
           ref={canvas}
           tabIndex={0}
-          aria-label="设备实时画面（点击后可直接键入文字、退格、回车与方向键）"
+          aria-label="设备实时画面（点击后可直接键盘输入）"
           hidden={!frame}
           onFocus={() => setKbFocused(true)}
           onBlur={() => {
@@ -754,10 +848,14 @@ export function EmulatorScreenPanel({
         )}
         {frame && (
           <div className="screen-hud">
-            <span style={{ color: '#34d399' }}>●</span>
-            <span>{activeMode.toUpperCase()}</span>
-            <span>·</span>
-            <span>{fps} FPS</span>
+            <span style={{ color: reconnecting ? '#f59e0b' : '#34d399' }}>●</span>
+            <span>{reconnecting ? '重连中…' : activeMode.toUpperCase()}</span>
+            {!reconnecting && (
+              <>
+                <span>·</span>
+                <span>{fps} FPS</span>
+              </>
+            )}
             {dims && (
               <>
                 <span>·</span>
@@ -770,7 +868,7 @@ export function EmulatorScreenPanel({
               <>
                 <span>·</span>
                 <span style={{ color: '#f6d27a', display: 'inline-flex', alignItems: 'center', gap: 3 }}>
-                  <Keyboard size={11} /> 键盘输入中
+                  <Keyboard size={11} /> 键盘
                 </span>
               </>
             )}
@@ -781,46 +879,43 @@ export function EmulatorScreenPanel({
             <MonitorPlay size={34} style={{ color: 'var(--accent)' }} />
             <strong>
               {hasDevice
-                ? '正在建立低延迟投屏流…'
+                ? '正在连接设备画面…'
                 : bundledSandbox
-                  ? 'Megumin 专属沙箱已就绪'
-                  : '选择或启动 Android 设备'}
+                  ? '一键启动专属沙箱'
+                  : '启动或连接 Android 设备'}
             </strong>
             <span>
               {hasDevice
-                ? `正在连接 ${device} (${MODE_LABELS[streamMode]})，支持鼠标点击与拖拽滑动`
-                : bundledSandbox
-                  ? '点击下方按钮即可后台自动启动 Megumin-Lab 专属沙箱、安装当前 APK 并联动开启抓包代理。'
-                  : '支持本机模拟器与 USB 调试真机，连接后可实时触控并一键启停 APK'}
+                ? `正在连接 ${device} (${MODE_LABELS[streamMode]})`
+                : '自动后台启动模拟器、配齐 Root / 系统 CA / Frida 并开启抓包，直接在此点按操作手机。'}
             </span>
             {!hasDevice && (profiles.length > 0 || bundledSandbox) && (
-              <div style={{ display: 'flex', gap: 8, marginTop: 6, flexWrap: 'wrap', justifyContent: 'center' }}>
-                <button
-                  type="button"
-                  className="ui-btn sm success"
-                  disabled={busy}
-                  onClick={() =>
-                    onQuickStart
-                      ? onQuickStart(true)
-                      : void run(() => launch(false, true))
-                  }
-                >
-                  <Play size={12} />
-                  {busy ? '正在准备沙箱…' : '一键启动沙箱 + 开启抓包'}
-                </button>
-              </div>
+              <button
+                type="button"
+                className="ui-btn success"
+                disabled={busy}
+                style={{ marginTop: 6 }}
+                onClick={() =>
+                  onQuickStart
+                    ? onQuickStart(true)
+                    : void run(() => launch(false, true, false))
+                }
+              >
+                <Play size={13} />
+                {busy ? '正在启动沙箱…' : '一键启动沙箱 + 抓包'}
+              </button>
             )}
           </div>
         )}
       </div>
 
-      {/* Hardware Navigation & Quick Keys */}
+      {/* Compact Hardware Navigation Bar */}
       <div className="device-nav-bar">
         <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
           {(
             [
               ['back', '返回', ArrowLeft],
-              ['home', '主屏幕', Home],
+              ['home', '主页', Home],
               ['recent', '多任务', Layers],
             ] as const
           ).map(([k, title, Icon]) => (
@@ -839,37 +934,41 @@ export function EmulatorScreenPanel({
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-          {(
-            [
-              ['volume_down', '音量减', Volume1],
-              ['volume_up', '音量加', Volume2],
-              ['rotate', '切换横竖屏', RotateCw],
-              ['notifications', '下拉通知栏', Bell],
-              ['power', '电源 / 亮屏', Power],
-            ] as const
-          ).map(([k, title, Icon]) => (
-            <button
-              type="button"
-              className="ui-btn sm icon-only"
-              key={k}
-              title={title}
-              aria-label={title}
-              disabled={!hasDevice}
-              onClick={() => sendKey(k)}
-            >
-              <Icon size={13} />
-            </button>
-          ))}
           <button
             type="button"
             className="ui-btn sm icon-only"
-            title="保存设备截图 PNG"
-            aria-label="保存截图"
+            aria-pressed={showTextBar}
+            title="展开文字输入框（或直接点击画面打字）"
+            disabled={!hasDevice}
+            onClick={() => setShowTextBar((v) => !v)}
+          >
+            <Keyboard size={13} />
+          </button>
+          <button
+            type="button"
+            className="ui-btn sm icon-only"
+            title="旋转屏幕"
+            disabled={!hasDevice}
+            onClick={() => sendKey('rotate')}
+          >
+            <RotateCw size={13} />
+          </button>
+          <button
+            type="button"
+            className="ui-btn sm icon-only"
+            title="电源 / 亮屏"
+            disabled={!hasDevice}
+            onClick={() => sendKey('power')}
+          >
+            <Power size={13} />
+          </button>
+          <button
+            type="button"
+            className="ui-btn sm icon-only"
+            title="保存 PNG 截图"
             disabled={!frame}
             onClick={() =>
-              canvas.current?.toBlob(
-                (b) => b && download('megumin-screen.png', b)
-              )
+              canvas.current?.toBlob((b) => b && download('megumin-screen.png', b))
             }
           >
             <Camera size={13} />
@@ -877,90 +976,76 @@ export function EmulatorScreenPanel({
         </div>
       </div>
 
-      {/* Quick Text Injection Bar */}
-      <form
-        className="device-text-bar"
-        onSubmit={(e) => {
-          e.preventDefault();
-          void sendText();
-        }}
-      >
-        <input
-          className="ui-input"
-          style={{ flex: 1, height: 26 }}
-          placeholder="向设备输入框发送文字 (回车提交)…"
-          value={textInput}
-          disabled={!hasDevice || busy}
-          onChange={(e) => setTextInput(e.target.value)}
-        />
-        <button
-          type="submit"
-          className="ui-btn sm"
-          disabled={!hasDevice || busy || !textInput.trim()}
+      {/* Collapsible Text Input Bar */}
+      {showTextBar && (
+        <form
+          className="device-text-bar"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void sendText();
+          }}
         >
-          <Send size={12} /> 发送
-        </button>
-      </form>
-
-      {/* Emulator & APK Lifecycle Action Dock */}
-      <div className="device-action-dock">
-        <div className="device-action-row">
-          <select
-            className="ui-select"
-            aria-label="模拟器配置"
-            value={profile}
-            onChange={(e) => pick(e.target.value)}
-            style={{ flex: 1, minWidth: 100 }}
-          >
-            {!profiles.length && <option value="">未检测到本机 AVD</option>}
-            {profiles.map((n) => (
-              <option key={n} value={n}>
-                {n === 'Megumin-Lab' ? 'Megumin-Lab（项目专属沙箱）' : n}
-              </option>
-            ))}
-          </select>
+          <input
+            className="ui-input"
+            style={{ flex: 1, height: 26 }}
+            placeholder="发送文字到设备 (回车提交)…"
+            value={textInput}
+            disabled={!hasDevice || busy}
+            onChange={(e) => setTextInput(e.target.value)}
+          />
           <button
-            type="button"
+            type="submit"
             className="ui-btn sm primary"
-            disabled={busy || (!profile && !bundledSandbox)}
-            onClick={() => void run(() => launch(false, true))}
-            title="后台无弹窗启动专属模拟器、注入抓包代理参数并自动安装当前 APK"
+            disabled={!hasDevice || busy || !textInput.trim()}
           >
-            <Play size={12} />
-            {busy ? '启动中…' : '一键启动沙箱'}
+            <Send size={12} /> 发送
           </button>
-        </div>
+        </form>
+      )}
 
-        {hasDevice && (
+      {/* Slim App Lifecycle Row (only when device connected) */}
+      {hasDevice && (workspace || pkg) && (
+        <div className="device-action-dock">
           <div className="device-action-row">
-            <button
-              type="button"
-              className="ui-btn sm success"
-              disabled={busy || (!workspace && !pkg)}
-              onClick={() =>
-                void run(() => appAction('launch', '已直接启动应用'))
-              }
-              title="不重装，直接拉起当前应用主界面"
-            >
-              <Play size={12} /> 启动应用
-            </button>
+            {workspace ? (
+              <button
+                type="button"
+                className="ui-btn sm primary"
+                disabled={busy}
+                onClick={() => void run(() => launch(true, true, false))}
+                title="安装当前 APK 并启动"
+              >
+                <Upload size={12} /> 安装并启动
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="ui-btn sm success"
+                disabled={busy || !pkg}
+                onClick={() =>
+                  void run(() => appAction('launch', '已启动应用'))
+                }
+              >
+                <Play size={12} /> 启动
+              </button>
+            )}
             <button
               type="button"
               className="ui-btn sm"
               disabled={busy || (!workspace && !pkg)}
               onClick={() =>
-                void run(() => appAction('restart', '已重启当前应用'))
+                void run(() => appAction('restart', '已重启应用'))
               }
-              title="强停并重新启动当前应用（不重装）"
+              title="重启当前应用"
             >
-              <RefreshCw size={12} /> 重启应用
+              <RefreshCw size={12} /> 重启
             </button>
             <button
               type="button"
               className="ui-btn sm danger"
               disabled={busy || (!workspace && !pkg)}
               onClick={() =>
-                void run(() => appAction('force_stop', '当前应用已强停'))
+                void run(() => appAction('force_stop', '已强停应用'))
               }
             >
               <Square size={11} /> 强停
@@ -970,26 +1055,15 @@ export function EmulatorScreenPanel({
               className="ui-btn sm"
               disabled={busy || (!workspace && !pkg)}
               onClick={() =>
-                void run(() => appAction('clear_data', '已清空应用本地数据'))
+                void run(() => appAction('clear_data', '已清空应用数据'))
               }
-              title="执行 pm clear 清除应用缓存与数据"
+              title="清除缓存与本地数据"
             >
               <Eraser size={12} /> 清数据
             </button>
-            {workspace && (
-              <button
-                type="button"
-                className="ui-btn sm primary"
-                disabled={busy}
-                onClick={() => void run(() => launch(true))}
-                title="将当前 APK 安装到设备并启动"
-              >
-                <Upload size={12} /> 安装并启动
-              </button>
-            )}
           </div>
-        )}
-      </div>
+        </div>
+      )}
 
       {status && (
         <div

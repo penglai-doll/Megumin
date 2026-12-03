@@ -428,7 +428,7 @@ export function SettingsModal({
       setUpdateResult(res);
     } catch (e) {
       setUpdateResult({
-        currentVersion: '0.1.2',
+        currentVersion: '0.1.3',
         hasUpdate: false,
         error: e instanceof Error ? e.message : String(e),
         repoUrl: GITHUB_REPO_URL,
@@ -551,7 +551,7 @@ export function SettingsModal({
                   }}
                 >
                   <strong style={{ fontSize: 15 }}>MEGUMIN APK Analysis Workbench</strong>
-                  <span className="ui-badge gold">v0.1.2</span>
+                  <span className="ui-badge gold">v0.1.3</span>
                 </div>
                 <p style={{ margin: '8px 0 0', color: 'var(--dim)', lineHeight: 1.65 }}>
                   开箱即用的纯 Rust 原生 Android 逆向与动态分析工作台：集成 Multi-DEX 反编译、ELF (.so) Rizin 伪 C 还原、系统级 CA 一键抓包、SNI HTTPS 解密、Frida 实时脚本执行、专属 Megumin-Lab 沙箱与 MCP AI 协同。

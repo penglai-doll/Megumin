@@ -1,13 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  ArrowDownToLine,
   Download,
+  Eraser,
   FileText,
   Pause,
   Play,
   Search,
   Star,
   WrapText,
-  ArrowDownToLine,
   Zap,
 } from 'lucide-react';
 import { download, useObservation } from './controls';
@@ -46,7 +47,8 @@ export function LogcatStudioPanel({
   const call = useObservation();
   const { client } = usePrefs();
   const [rows, setRows] = useState<Row[]>([]);
-  const [q, query] = useState('package:mine');
+  const [q, query] = useState('');
+  const [minLevel, setMinLevel] = useState<'V' | 'I' | 'W' | 'E'>('V');
   const [live, watch] = useState(true);
   const [wrap, wrapping] = useState(true);
   const [follow, scroll] = useState(true);
@@ -65,17 +67,19 @@ export function LogcatStudioPanel({
     let t: ReturnType<typeof setTimeout>;
     async function tick() {
       try {
-        const v = await call<Row[]>('sysmon.stream_logcat', {
-          sessionId: session,
-        });
-        if (active) {
-          setRows(v || []);
-          fail('');
+        if (!document.hidden) {
+          const v = await call<Row[]>('sysmon.stream_logcat', {
+            sessionId: session,
+          });
+          if (active) {
+            setRows(v || []);
+            fail('');
+          }
         }
       } catch (e) {
         if (active) fail(e instanceof Error ? e.message : String(e));
       } finally {
-        if (active) t = setTimeout(tick, 1400);
+        if (active) t = setTimeout(tick, 2200);
       }
     }
     void tick();
@@ -86,8 +90,10 @@ export function LogcatStudioPanel({
   }, [session, live, call]);
 
   const toks = q.trim().split(/\s+/).filter(Boolean);
-  const selected = rows.filter((r) =>
-    toks.every((t) => {
+  const minIdx = levels.indexOf(minLevel);
+  const selected = rows.filter((r) => {
+    if (levels.indexOf(r.level) < minIdx) return false;
+    return toks.every((t) => {
       const minus = t.startsWith('-');
       const s = minus ? t.slice(1) : t;
       let keep = true;
@@ -111,8 +117,8 @@ export function LogcatStudioPanel({
           .includes(s.toLowerCase());
       }
       return minus ? !keep : keep;
-    })
-  );
+    });
+  });
 
   const shown = selected.map((r) =>
     [r.time, r.pid, r.tid, r.level, r.tag, r.message].join(' ')
@@ -133,32 +139,35 @@ export function LogcatStudioPanel({
     }
   }
 
-  const activeLevelMatch = q.match(/level:(\S+)/i)?.[1]?.toUpperCase() || '';
-
   return (
     <section className="d-panel">
       <div className="d-bar">
-        <label className="ui-search-wrap" style={{ flex: 1, minWidth: 160, height: 26 }}>
+        <label className="ui-search-wrap" style={{ flex: 1, minWidth: 150, height: 26 }}>
           <Search size={12} />
           <input
-            aria-label="结构化日志查询"
+            aria-label="搜索日志"
             value={q}
             onChange={(e) => query(e.target.value)}
-            placeholder="package:mine level:W -tag:RenderThread"
+            placeholder="搜索关键词 / tag: / re:正则…"
           />
         </label>
 
-        <div className="seg-tabs compact" title="最低日志级别过滤">
-          {levels.split('').map((l) => (
+        <div className="seg-tabs compact" title="最低日志级别">
+          {(
+            [
+              ['V', '全部'],
+              ['I', 'Info+'],
+              ['W', 'Warn+'],
+              ['E', 'Error'],
+            ] as const
+          ).map(([lvl, label]) => (
             <button
               type="button"
-              key={l}
-              aria-pressed={activeLevelMatch === l || aliases[activeLevelMatch.toLowerCase()] === l}
-              onClick={() =>
-                query(q.replace(/ ?level:\S+/gi, '').trim() + ' level:' + l)
-              }
+              key={lvl}
+              aria-pressed={minLevel === lvl}
+              onClick={() => setMinLevel(lvl)}
             >
-              {l}
+              {label}
             </button>
           ))}
         </div>
@@ -173,21 +182,30 @@ export function LogcatStudioPanel({
         </button>
         <button
           type="button"
-          className="ui-btn sm"
+          className="ui-btn sm icon-only"
+          title="清空当前显示"
+          disabled={!rows.length}
+          onClick={() => setRows([])}
+        >
+          <Eraser size={12} />
+        </button>
+        <button
+          type="button"
+          className="ui-btn sm icon-only"
           aria-pressed={wrap}
           onClick={() => wrapping(!wrap)}
           title="自动换行"
         >
-          <WrapText size={12} /> 换行
+          <WrapText size={12} />
         </button>
         <button
           type="button"
-          className="ui-btn sm"
+          className="ui-btn sm icon-only"
           aria-pressed={follow}
           onClick={() => scroll(!follow)}
           title="自动滚动到底部"
         >
-          <ArrowDownToLine size={12} /> 跟随
+          <ArrowDownToLine size={12} />
         </button>
         <button
           type="button"
@@ -210,8 +228,8 @@ export function LogcatStudioPanel({
           <div className="ui-empty-icon">
             <FileText size={22} />
           </div>
-          <strong>附加进程后开始实时采集 Logcat</strong>
-          <p>支持 package:mine、tag:、level:、re: 正则过滤，以及点击异常堆栈直达反编译 Java 源码行。</p>
+          <strong>附加应用后自动开始记录日志</strong>
+          <p>支持关键词搜索、级别过滤，点击异常堆栈可直接跳到反编译源码行。</p>
           {onQuickAttach && (
             <button type="button" className="ui-btn primary" onClick={onQuickAttach}>
               <Zap size={13} /> 一键附加当前应用 {pkg ? `(${pkg})` : ''}
@@ -222,7 +240,7 @@ export function LogcatStudioPanel({
         <div className={'log-lines ' + (wrap ? 'wrap' : '')} ref={end}>
           {selected.length === 0 ? (
             <div style={{ padding: 24, textAlign: 'center', color: 'var(--dim)', fontFamily: 'var(--font-sans)' }}>
-              正在监听目标进程日志输出…
+              正在等待应用日志输出…
             </div>
           ) : (
             selected.map((r, i) => {
@@ -241,7 +259,7 @@ export function LogcatStudioPanel({
                       color: starred ? 'var(--accent)' : 'var(--dim)',
                       cursor: 'pointer',
                     }}
-                    aria-label="切换日志书签"
+                    aria-label="收藏日志行"
                     onClick={() =>
                       mark((old) => {
                         const n = new Set(old);
@@ -256,7 +274,17 @@ export function LogcatStudioPanel({
                   <span style={{ color: 'var(--dim)', whiteSpace: 'nowrap' }}>
                     {r.time}
                   </span>
-                  <span className={`ui-badge ${r.level === 'E' || r.level === 'F' ? 'danger' : r.level === 'W' ? 'warn' : r.level === 'I' ? 'ok' : 'info'}`}>
+                  <span
+                    className={`ui-badge ${
+                      r.level === 'E' || r.level === 'F'
+                        ? 'danger'
+                        : r.level === 'W'
+                          ? 'warn'
+                          : r.level === 'I'
+                            ? 'ok'
+                            : 'info'
+                    }`}
+                  >
                     {r.level}
                   </span>
                   <b style={{ whiteSpace: 'nowrap' }}>{r.tag}</b>
@@ -265,7 +293,12 @@ export function LogcatStudioPanel({
                       <button
                         type="button"
                         className="source-link raw-btn"
-                        style={{ background: 'transparent', border: 0, padding: 0, textAlign: 'left' }}
+                        style={{
+                          background: 'transparent',
+                          border: 0,
+                          padding: 0,
+                          textAlign: 'left',
+                        }}
                         title="点击定位反编译方法声明"
                         onClick={() => void open(m[1], m[2])}
                       >

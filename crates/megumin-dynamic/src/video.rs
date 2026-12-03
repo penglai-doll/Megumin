@@ -84,6 +84,7 @@ async fn produce(
     let mut dimensions = None;
     let mut native_size_only = settings.max_size == 0;
     while !tx.is_closed() {
+        let frame_start = Instant::now();
         if mode == "h264" {
             let device = adb
                 .shell(id, "shell:wm size")
@@ -148,6 +149,15 @@ async fn produce(
         tx.send(Packet::Frame(frame))
             .await
             .map_err(|_| anyhow!("连接结束"))?;
+        // Pace screencap loops so SurfaceFlinger & touch input stay responsive.
+        let min_interval = if mode == "mjpeg" {
+            Duration::from_millis(85)
+        } else {
+            Duration::from_millis(160)
+        };
+        if let Some(remaining) = min_interval.checked_sub(frame_start.elapsed()) {
+            tokio::time::sleep(remaining).await;
+        }
     }
     Ok(())
 }
@@ -317,9 +327,32 @@ impl AccessUnits {
         ensure!(self.pending.len() <= 8 << 20, "AVC 单元过大");
         if end {
             let last = std::mem::take(&mut self.pending);
+            self.scan = 0;
             self.nal(&last, &mut out)?;
             self.flush(&mut out);
         }
+        Ok(out)
+    }
+    fn has_pending_frame(&self) -> bool {
+        self.has_slice
+            || self
+                .pending
+                .first()
+                .is_some_and(|b| matches!(b & 31, 1 | 5))
+    }
+    /// Flush the final frame when Android's screenrecord goes idle (no display changes),
+    /// while preserving SPS/PPS/sync state for the next frame.
+    fn flush_idle(&mut self) -> Result<Vec<Vec<u8>>> {
+        let mut out = vec![];
+        let mut last = std::mem::take(&mut self.pending);
+        self.scan = 0;
+        while last.last() == Some(&0) {
+            last.pop();
+        }
+        if !last.is_empty() {
+            self.nal(&last, &mut out)?;
+        }
+        self.flush(&mut out);
         Ok(out)
     }
 }
@@ -454,11 +487,22 @@ async fn recording(
             && !parser.sps.is_empty()
             && !parser.pps.is_empty()
             && parser.pending.first().is_some_and(|b| b & 31 == 5);
+        // Once live H.264 streaming has begun, flush the final pending slice after 65ms of idle
+        // so the last rendered frame after a tap/scroll is never trapped until the next touch.
+        let idle_flush_ready = announced && parser.has_pending_frame();
         let seconds = if announced || previewed { 176 } else { 6 };
         let deadline = started + Duration::from_secs(seconds);
         let n = tokio::select! {
             result = tokio::time::timeout_at(deadline,stream.read(&mut buffer)) =>
                 result.context("等待编码器输出超时")??,
+            _ = tokio::time::sleep(Duration::from_millis(65)), if idle_flush_ready => {
+                for frame in parser.flush_idle()? {
+                    tx.send(Packet::Frame(frame))
+                        .await
+                        .map_err(|_| anyhow!("连接结束"))?;
+                }
+                continue;
+            }
             _ = tokio::time::sleep(Duration::from_millis(300)), if waiting_for_delimiter => {
                 let (width,height,device_width,device_height,frame) = screenshot(adb,id,settings.max_size).await?;
                 tx.send(Packet::Meta {mode:"mjpeg",width,height,device_width,device_height}).await.map_err(|_|anyhow!("连接结束"))?;
@@ -523,6 +567,33 @@ mod tests {
                 ],
                 vec![2, 0, 0, 0, 1, 0x41, 128]
             ]
+        );
+    }
+    #[test]
+    fn idle_flush_emits_final_frame_and_preserves_sync() {
+        let mut parser = AccessUnits::default();
+        let initial = [
+            0, 0, 0, 1, 0x67, 42, 0, 0, 1, 0x68, 9, 0, 0, 1, 0x65, 128, 0, 0, 1, 0x41, 128,
+        ];
+        // Without a trailing start code, both the IDR (in picture) and trailing P-frame (in pending)
+        // wait for idle flush.
+        assert!(parser.feed(&initial, false).unwrap().is_empty());
+        assert!(parser.has_pending_frame());
+        let flushed = parser.flush_idle().unwrap();
+        assert_eq!(
+            flushed,
+            vec![
+                vec![1, 0, 0, 0, 1, 0x67, 42, 0, 0, 0, 1, 0x68, 9, 0, 0, 0, 1, 0x65, 128],
+                vec![2, 0, 0, 0, 1, 0x41, 128],
+            ]
+        );
+        assert!(!parser.has_pending_frame());
+        // Next delta frame arrives seamlessly with SPS/PPS sync intact
+        let next = parser.feed(&[0, 0, 1, 0x41, 129], false).unwrap();
+        assert!(next.is_empty());
+        assert_eq!(
+            parser.flush_idle().unwrap(),
+            vec![vec![2, 0, 0, 0, 1, 0x41, 129]]
         );
     }
     #[test]
