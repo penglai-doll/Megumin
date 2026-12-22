@@ -11,13 +11,28 @@ use std::{
     path::{Path, PathBuf},
 };
 
+// The opt-in local trial build keeps its settings and caches beside the executable.
+// Installed builds continue to use the platform directories.
+fn portable_profile() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("MEGUMIN_CONFIG_DIR") {
+        return Some(dir.into());
+    }
+    if option_env!("MEGUMIN_PORTABLE").is_some() {
+        return Some(std::env::current_exe().ok()?.parent()?.join("Megumin-Data"));
+    }
+    option_env!("MEGUMIN_LOCAL_TRIAL")?;
+    Some(std::env::current_exe().ok()?.parent()?.join("trial-profile"))
+}
+
 pub fn data_dir() -> PathBuf {
-    if let Some(dir)=std::env::var_os("MEGUMIN_CONFIG_DIR") {return PathBuf::from(dir).join("data")}
+    if let Some(dir) = portable_profile() {
+        return dir.join("data");
+    }
     directories::BaseDirs::new().map(|d| d.data_local_dir().join("Megumin/data")).unwrap_or_else(|| std::env::temp_dir().join("Megumin/data"))
 }
 pub fn config_dir() -> Result<PathBuf> {
-    if let Some(p) = std::env::var_os("MEGUMIN_CONFIG_DIR") {
-        return Ok(p.into());
+    if let Some(p) = portable_profile() {
+        return Ok(p);
     }
     let dirs = directories::BaseDirs::new().context("no user configuration directory")?;
     #[cfg(windows)]

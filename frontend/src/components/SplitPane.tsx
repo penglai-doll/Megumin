@@ -4,16 +4,19 @@ export function SplitPane({
   id,
   initial,
   vertical = false,
+  collapsed,
   children,
 }: {
   id: string;
   initial: number[];
   vertical?: boolean;
+  collapsed?: 'first'|'last';
   children: ReactNode;
 }) {
   const { settings, save } = usePrefs();
   const panes = Children.toArray(children);
   const saved = settings.layout[id];
+  const hidden = collapsed === 'first' ? 0 : collapsed === 'last' ? panes.length - 1 : -1;
   const sizes = saved?.length === panes.length ? saved : initial;
   const [drag, setDrag] = useState<number[] | null>(null);
   const group = useRef<HTMLDivElement>(null);
@@ -44,7 +47,7 @@ export function SplitPane({
     >
       {panes.map((pane, i) => (
         <Fragment key={i}>
-          {i > 0 && (
+          {i > 0 && hidden !== i && hidden !== i-1 && (
             <div
               className="split-handle"
               role="separator"
@@ -88,7 +91,8 @@ export function SplitPane({
           )}
           <div
             className="split-child"
-            style={{ flex: (drag || sizes)[i] + ' 1 0%' }}
+            style={{ flex: hidden === -1 ? (drag || sizes)[i] + ' 1 0%' : '1 1 0%',
+              display: hidden === i ? 'none' : undefined }}
           >
             {pane}
           </div>

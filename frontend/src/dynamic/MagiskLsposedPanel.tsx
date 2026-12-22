@@ -182,7 +182,7 @@ export function MagiskLsposedPanel({
         steps?: { id: string; label: string; ok: boolean; skipped?: boolean; detail: string }[];
       }>('emulator.setup_sandbox', { deviceId: device });
       setSetupSteps(r.steps || []);
-      setInfo('已完成测试设备沙箱环境核检与配置准备');
+      setInfo('配置结果请查看分项状态，跳过的项目尚未验证');
       await refresh('status');
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
@@ -383,12 +383,12 @@ export function MagiskLsposedPanel({
                       Megumin-Lab 专属沙箱一键配置与快照
                     </span>
                     <span className={`ui-badge ${sandbox.readySnapshot ? 'ok' : 'gold'}`}>
-                      {sandbox.readySnapshot ? 'Megumin-Ready 快照就绪' : '可保存就绪快照'}
+                      {sandbox.readySnapshot ? '已发现 Megumin-Ready 快照' : '可保存就绪快照'}
                     </span>
                   </div>
                   <div style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
                     <small style={{ color: 'var(--dim)', lineHeight: 1.5 }}>
-                      在专属 Megumin-Lab 沙箱中完成 CA、Magisk / LSPosed 与 Frida 配置后，点击“保存就绪快照”，以后每次打开 MEGUMIN 即可数秒热恢复全部环境。
+                      镜像或配置更新可能导致快照失效。恢复后请重新检查实际运行状态。
                     </small>
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
                       <button
@@ -503,15 +503,15 @@ export function MagiskLsposedPanel({
                         <CheckCircle2
                           size={13}
                           style={{
-                            color: s.ok ? 'var(--ok)' : s.skipped ? 'var(--dim)' : 'var(--warn)',
+                            color: s.ok && !s.skipped ? 'var(--ok)' : s.skipped ? 'var(--dim)' : 'var(--warn)',
                             flexShrink: 0,
                             marginTop: 2,
                           }}
                         />
                         <div style={{ minWidth: 0 }}>
                           <span style={{ fontWeight: 600 }}>{s.label}</span>{' '}
-                          <span className={`ui-badge ${s.ok ? 'ok' : s.skipped ? '' : 'warn'}`}>
-                            {s.ok ? '已就绪' : s.skipped ? '跳过' : '未完成'}
+                          <span className={`ui-badge ${s.ok && !s.skipped ? 'ok' : s.skipped ? '' : 'warn'}`}>
+                            {s.ok && !s.skipped ? '已就绪' : s.skipped ? '跳过' : '未完成'}
                           </span>
                           {s.detail && (
                             <small style={{ color: 'var(--dim)', display: 'block', marginTop: 2 }}>

@@ -935,8 +935,6 @@ input[type='checkbox'] {
 }
 
 .flow-inspector {
-  min-height: 120px;
-  max-height: 47%;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -2116,8 +2114,7 @@ input[type='checkbox'] {
 .d-screen,
 .d-panel,
 .d-terminal,
-.traffic-studio,
-.feature-hub {
+.traffic-studio {
   height: 100%;
   min-height: 0;
   color: var(--ink);
@@ -2320,78 +2317,6 @@ input[type='checkbox'] {
   align-items: center;
   flex-wrap: wrap;
   gap: 5px;
-}
-
-/* Feature Hub Bento Grid */
-.feature-hub {
-  padding: clamp(16px, 2.4vw, 28px);
-  overflow: auto;
-}
-.feature-hub-head {
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 10px;
-  margin-bottom: 16px;
-}
-.feature-hub h2 {
-  font-weight: 700;
-  font-size: 20px;
-  margin: 0;
-}
-.feature-hub-head p {
-  color: var(--dim);
-  margin: 4px 0 0;
-  font-size: 12.5px;
-}
-.feature-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr));
-  gap: 10px;
-}
-.feature-card {
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--panel);
-  text-align: left;
-  padding: 13px 14px;
-  display: flex;
-  align-items: flex-start;
-  gap: 12px;
-  cursor: pointer;
-  color: var(--ink);
-  transition: transform 140ms ease, border-color 140ms ease, box-shadow 160ms ease, background 140ms ease;
-}
-.feature-card:hover {
-  transform: translateY(-1.5px);
-  border-color: var(--accent-border);
-  background: color-mix(in srgb, var(--active) 35%, var(--panel));
-  box-shadow: 0 8px 22px -12px rgba(0, 0, 0, 0.4);
-}
-.feature-card-icon {
-  width: 36px;
-  height: 36px;
-  border-radius: 9px;
-  border: 1px solid var(--accent-border);
-  background: var(--accent-bg);
-  color: var(--accent);
-  display: grid;
-  place-items: center;
-  flex-shrink: 0;
-}
-.feature-card strong {
-  display: block;
-  font-size: 13px;
-  font-weight: 650;
-  color: var(--ink);
-}
-.feature-card small {
-  display: block;
-  margin-top: 3px;
-  color: var(--dim);
-  font-size: 11.5px;
-  line-height: 1.45;
 }
 
 /* Traffic Studio Layout */

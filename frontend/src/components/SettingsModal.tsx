@@ -273,9 +273,9 @@ const sections: {
         key: 'screenMode',
         label: '实时投屏引擎',
         options: options(
-          'h264|H.264 硬件流 (推荐 · 30–60 FPS 低延迟)',
-          'mjpeg|JPEG 高速帧流 (高兼容 · 中低延迟)',
-          'png|ADB PNG 无损帧 (低帧率保底)'
+          'h264|H.264 视频（推荐，按画面变化更新）',
+          'mjpeg|JPEG 兼容截图（帧率取决于设备）',
+          'png|PNG 无损截图（更新较慢）'
         ),
       },
       {
@@ -325,23 +325,26 @@ async function openExternalUrl(url: string) {
 }
 
 export function SettingsModal({
+  initial = 'appearance',
   close,
   onApplied,
   onWizard,
   runtime,
 }: {
+  initial?: Section;
   close: () => void;
   onWizard: () => void;
   onApplied: () => void;
   runtime?: ReactNode;
 }) {
   const { settings, saved, preview, save, t, hasKey, client } = usePrefs();
-  const [selected, select] = useState<Section>('appearance');
+  const [selected, select] = useState<Section>(initial);
   const [query, search] = useState('');
   const [key, setKey] = useState<string | undefined>();
   const [status, notice] = useState('');
   const [busy, working] = useState(false);
   const [listDrafts, setListDrafts] = useState<Record<string, string>>({});
+  const [advancedRuntime, setAdvancedRuntime] = useState(initial === 'runtime');
   const [detectedPaths, setDetectedPaths] = useState<DetectedRuntimePaths>({});
   const [storagePaths, setStoragePaths] = useState<Record<string, string>>({});
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -428,7 +431,7 @@ export function SettingsModal({
       setUpdateResult(res);
     } catch (e) {
       setUpdateResult({
-        currentVersion: '0.1.3',
+        currentVersion: '0.1.7',
         hasUpdate: false,
         error: e instanceof Error ? e.message : String(e),
         repoUrl: GITHUB_REPO_URL,
@@ -551,7 +554,7 @@ export function SettingsModal({
                   }}
                 >
                   <strong style={{ fontSize: 15 }}>MEGUMIN APK Analysis Workbench</strong>
-                  <span className="ui-badge gold">v0.1.3</span>
+                  <span className="ui-badge gold">v0.1.7</span>
                 </div>
                 <p style={{ margin: '8px 0 0', color: 'var(--dim)', lineHeight: 1.65 }}>
                   开箱即用的纯 Rust 原生 Android 逆向与动态分析工作台：集成 Multi-DEX 反编译、ELF (.so) Rizin 伪 C 还原、系统级 CA 一键抓包、SNI HTTPS 解密、Frida 实时脚本执行、专属 Megumin-Lab 沙箱与 MCP AI 协同。
@@ -660,7 +663,7 @@ export function SettingsModal({
                   </div>
                   <div>
                     <small>动态分析沙箱</small>
-                    <b>Megumin-Lab 一键启动 · H.264 投屏 · 系统级 CA + SNI HTTPS 抓包 · Frida 实时执行</b>
+                    <b>Megumin-Lab 专属环境 · 投屏和高级组件需逐项验证</b>
                   </div>
                   <div>
                     <small>本地隐私与开源</small>
@@ -673,6 +676,15 @@ export function SettingsModal({
             <>
               <h3>{section.title}</h3>
               {section.id === 'runtime' && (
+                <>
+                  <p className="runtime-note">在动态分析中打开“专属沙箱”检查并启动随包环境。这里的自选路径只用于高级流程。</p>
+                  <button type="button" className="command" aria-expanded={advancedRuntime}
+                    onClick={() => setAdvancedRuntime(v => !v)}>
+                    {advancedRuntime ? '收起' : '展开'}高级设置 · 自选模拟器、组件和路径
+                  </button>
+                </>
+              )}
+              {section.id === 'runtime' && (advancedRuntime || needle) && (
                 <>
                   {runtime || (
                     <EmulatorPanel
@@ -720,6 +732,8 @@ export function SettingsModal({
                 </>
               )}
               {section.fields.map((f) => {
+                if (section.id === 'runtime' && !advancedRuntime && !needle &&
+                    ['sdkPath','adbPath','sandboxDir','devices','proxyPort'].includes(f.key)) return null;
                 const value = (
                   settings[section.id] as unknown as Record<string, unknown>
                 )[f.key];

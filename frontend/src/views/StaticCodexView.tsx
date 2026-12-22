@@ -1,3 +1,5 @@
+import {OfflineExplanation} from '../components/OfflineExplanation';
+import { useDraft } from '../dock/workspaceMemory';
 import { DockWorkbench } from '../dock/DockWorkbench';
 import type { DockHandle } from '../dock/panelRegistry';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -11,6 +13,7 @@ import {
   GitFork,
   MessageSquarePlus,
   Pencil,
+  PanelLeft,
   Radio,
   Search,
   Sparkles,
@@ -46,6 +49,10 @@ import { PackageDetails } from './PackageDetails';
 type Place = { cls: string; line?: number; symbol?: string };
 type Resource = { id: string; name: string; value: string; type: string };
 interface Props {
+  active: boolean;
+  navigation: number;
+  onReturn?: () => void;
+  returnLabel?:string;
   workspace: WorkspaceSnapshot;
   activeSubTab: 'code' | 'manifest' | 'elf';
   onChangeSubTab: (v: 'code' | 'manifest' | 'elf') => void;
@@ -61,7 +68,7 @@ interface Props {
   searchSeed?: string;
 }
 export function StaticCodexView({
-  workspace: ws,
+  workspace: ws, active, navigation, onReturn, returnLabel,
   activeSubTab,
   onChangeSubTab,
   selectedClassName,
@@ -77,7 +84,14 @@ export function StaticCodexView({
   const { settings, client, t } = usePrefs();
   const ctxMenu = useContextMenu();
   const dock = useRef<DockHandle|null>(null);
+  const dexOnly=/\.dex$/i.test(ws.fileName);
+  const [treeHidden, hideTree] = useDraft('StaticCodexView.treeHidden', false);
   const focusedTarget=useRef('');
+  useEffect(() => {
+    if (!navigation) return;
+    if (activeSubTab === 'code') dock.current?.open('java', selectedClassName, true);
+    else dock.current?.open(activeSubTab, activeSubTab === 'elf' ? elf : undefined, true);
+  }, [navigation]);
   const [search, setSearch] = useState(false),
     [message, notice] = useState(''),
     [notes, setNotes] = useState<Annotation[]>([]);
@@ -88,8 +102,8 @@ export function StaticCodexView({
     [history, setHistory] = useState<Place[]>([{ cls: selectedClassName }]),
     [cursor, at] = useState(0);
   const [elf, setElf] = useState(''),
-    [editing, edit] = useState(''),
-    [input, setInput] = useState(''),
+    [editing, edit] = useDraft('StaticCodexView.editing', ''),
+    [input, setInput] = useDraft('StaticCodexView.input', ''),
     [xrefMode, setXrefMode] = useState<XrefsMode>('usage'),
     [xrefTarget, setXrefTarget] = useState(''),
     [xrefLoading, setXrefLoading] = useState(false),
@@ -107,7 +121,6 @@ export function StaticCodexView({
     setUsages(null);
     setTree(null);
     setXrefTarget('');
-    edit('');
   }, [ws.id]);
   useEffect(() => {
     if (searchRequest) setSearch(true);
@@ -241,6 +254,7 @@ export function StaticCodexView({
         return;
       }
       if (kind === 'probe') {
+        if(dexOnly){ notice('独立 DEX 仅支持静态阅读');return; }
         const id = targetSymbol.includes('(') ? targetSymbol : resolvedMethodId;
         const bodyPayload = {
           symbol: id || targetSymbol,
@@ -347,10 +361,11 @@ export function StaticCodexView({
     }
   };
   useEffect(() => {
+    if (!active) return;
     const listener = (e: KeyboardEvent) => keyHandlerRef.current(e);
     window.addEventListener('keydown', listener);
     return () => window.removeEventListener('keydown', listener);
-  }, []);
+  }, [active]);
   function focusSymbol(s: SymbolSpan) {
     void client
       .getClassDetail(s.className)
@@ -371,6 +386,7 @@ export function StaticCodexView({
   const code = (lang: 'java'|'smali', d:ClassDetail) =>
     d && (
       <SyntaxCodeView
+        action={<OfflineExplanation kind="class" key={d.className} subject={d.className}/>}
         language={lang}
         code={lang === 'java' ? d.javaSource : d.smaliSource}
         title={lang === 'java' ? 'Java 伪代码' : 'Smali 指令'}
@@ -486,7 +502,7 @@ export function StaticCodexView({
                     onSelect: () => void action('explain', { line, symbol: s?.target }),
                   },
                   {
-                    id: 'probe',
+                    id: 'probe', disabled:dexOnly,
                     label:
                       '生成 Frida 观测脚本' +
                       (lineMethod?.name ? ` · ${lineMethod.name}()` : ''),
@@ -502,7 +518,7 @@ export function StaticCodexView({
     );
   return (
     <div className="static-browser">
-      <SplitPane id="static-tree" initial={[0.27, 0.73]}>
+      <SplitPane id="static-tree" collapsed={treeHidden ? 'first' : undefined} initial={[0.24, 0.76]}>
         <ProjectTree
           ws={ws}
           notes={notes}
@@ -517,11 +533,7 @@ export function StaticCodexView({
             handle={dock}
             area="static"
             hash={ws.sha256}
-            choices={
-              settings.appearance.experience === 'expert'
-                ? ['java', 'smali', 'cfg', 'elf', 'xrefs', 'manifest']
-                : ['java', 'manifest', 'elf', 'xrefs']
-            }
+            choices={dexOnly?['java','smali','cfg','xrefs']:['java', 'smali', 'cfg', 'elf', 'xrefs', 'manifest','resource']}
             initial={[
               activeSubTab === 'code'
                 ? {
@@ -545,6 +557,11 @@ export function StaticCodexView({
             ]}
             leftActions={
               <>
+                <button type="button" className="command" aria-label="项目树" title="显示或收起项目树"
+                  aria-expanded={!treeHidden} onClick={() => hideTree(v => !v)}><PanelLeft size={14}/></button>
+                {onReturn && <button type="button" className="command return-link" onClick={onReturn}>
+                  <ArrowLeft size={14}/>{returnLabel||'返回动态分析'}
+                </button>}
                 <button
                   type="button"
                   aria-label="后退"
@@ -596,7 +613,7 @@ export function StaticCodexView({
               </>
             }
             target={(k) =>
-              k === 'elf'
+              k === 'resource' ? 'resources.arsc' : k === 'elf'
                 ? elf || ws.nativeLibs[0]?.path
                 : ['java', 'smali', 'cfg'].includes(k)
                   ? selectedClassName
@@ -737,5 +754,6 @@ function ResourcePanel({path}:{path:string}){
  client.requestJson<typeof data>('/api/static/resources?'+new URLSearchParams(path==='resources.arsc'?{q:filter,limit:'500'}:{path} as Record<string,string>));
  void request.then(r=>{if(live)setData(r)}).catch(e=>{if(live)setData({text:String(e)})});return()=>{live=false}},[client,path,filter]);
  return <div className="resource-preview">{path==='resources.arsc'&&<input aria-label="筛选资源" className="field-input" value={filter} onChange={e=>setFilter(e.target.value)}/>}
+ {data.items?.length===0&&<p className="empty-pane">{filter?'没有匹配的资源，请更换筛选条件。':'没有可列出的资源。也可从项目树打开具体文件。'}</p>}
  {data.image?<img src={data.image} alt={path}/>:data.items?<table><tbody>{data.items.map(r=><tr key={r.id}><td>{r.id}</td><td>{r.name}</td><td>{r.value}</td></tr>)}</tbody></table>:<SyntaxCodeView language={path.endsWith('.xml')?'xml':'json'} code={data.text||''} title={path}/>}</div>
 }

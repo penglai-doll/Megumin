@@ -1,7 +1,7 @@
 {
   "project": "megumin",
   "displayName": "MEGUMIN — Crimson APK Analysis Workbench",
-  "version": "0.1.3",
+  "version": "0.1.7",
   "defaults": {
     "host": "127.0.0.1",
     "port": 7331,
@@ -126,6 +126,7 @@
         "sysmon.list_sandbox_files",
         "sysmon.read_shared_prefs",
         "sysmon.query_sqlite",
+        "sysmon.query_export",
         "sysmon.dump_activity_stack"
       ]
     },
@@ -167,6 +168,7 @@
         "emulator.download",
         "emulator.quick_launch",
         "emulator.app_action",
+        "emulator.diagnostic",
         "emulator.setup_sandbox"
       ]
     },

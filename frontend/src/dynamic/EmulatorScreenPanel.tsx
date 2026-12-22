@@ -1,9 +1,9 @@
 import {
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
-  type PointerEvent,
 } from 'react';
 import {
   ArrowLeft,
@@ -28,57 +28,65 @@ import {
 import { usePrefs, type ScreenStreamMode } from '../settings';
 import { useObservation, download } from './controls';
 import { useContextMenu } from '../components/ContextMenu';
+import { useScreenStream, MODE_LABELS } from './useScreenStream';
+import { useScreenTouch } from './useScreenTouch';
+import './screenPanel.css';
 import type { DynamicDevice } from '../types/protocol';
 
 interface Props {
   device: string;
+  instanceId?: string;
   devices: DynamicDevice[];
   workspace: string;
+  workspacePackage?: string;
   pkg?: string;
-  choose: (v: string) => void;
+  choose: (v: string, instanceId?: string) => void;
   refresh: () => void;
   onQuickStart?: (withProxy: boolean) => void;
+  paused?: boolean;
+  externalBusy?: boolean;
+  sessionActive?: boolean;
 }
 
-/** Extract avc1.PPCCLL codec string from H.264 Annex-B SPS NAL unit if present. */
-function detectAvcCodec(data: Uint8Array): string {
-  for (let i = 0; i < data.length - 6; i++) {
-    let startLen = 0;
-    if (
-      data[i] === 0 &&
-      data[i + 1] === 0 &&
-      data[i + 2] === 0 &&
-      data[i + 3] === 1
-    ) {
-      startLen = 4;
-    } else if (data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 1) {
-      startLen = 3;
-    }
-    if (startLen > 0) {
-      const nalIdx = i + startLen;
-      if ((data[nalIdx] & 0x1f) === 7 && nalIdx + 3 < data.length) {
-        const hex = (n: number) => n.toString(16).padStart(2, '0').toUpperCase();
-        return `avc1.${hex(data[nalIdx + 1])}${hex(data[nalIdx + 2])}${hex(data[nalIdx + 3])}`;
-      }
-    }
-  }
-  return 'avc1.42E01F';
+interface RuntimeCheck {
+  instanceId?: string;
+  packageName?: string;
+  installed?: boolean | null;
+  processId?: number | null;
 }
 
-const MODE_LABELS: Record<ScreenStreamMode, string> = {
-  h264: 'H.264',
-  mjpeg: 'JPEG',
-  png: 'PNG',
-};
+const confirmations = {
+  install: ['安装并启动', '将当前 APK 安装到目标设备并请求启动。'],
+  cold: ['冷启动', '冷启动会中断专属沙箱内的操作。'],
+  stop: ['关闭模拟器', '未保存的操作会中断。'],
+  legacy: ['开启分段滚动', '拖动时会分多次短滑动，适合滚动列表。取消只能阻止后续滑动，仅本次投屏生效。'],
+  restart: ['重启应用', '未保存的操作可能丢失。'],
+  force_stop: ['强制停止', '应用将立即停止，未保存的操作可能丢失。'],
+  clear_data: ['清除数据', '此操作会删除该应用的本地数据，无法撤销。'],
+} as const;
+type ConfirmAction = keyof typeof confirmations;
+
+function screenActive(dialog: HTMLDialogElement) {
+  const panel = dialog.parentElement;
+  if (!panel?.isConnected || document.hidden || panel.closest('[inert],[hidden],[aria-hidden="true"]')) return false;
+  const rect = panel.getBoundingClientRect();
+  return rect.width > 0 && rect.height > 0 && rect.top < innerHeight && rect.bottom > 0 &&
+    rect.left < innerWidth && rect.right > 0 && getComputedStyle(panel).visibility === 'visible';
+}
 
 export function EmulatorScreenPanel({
   device,
+  instanceId,
   devices,
   workspace,
+  workspacePackage,
   pkg,
   choose,
   refresh,
   onQuickStart,
+  paused = false,
+  externalBusy = false,
+  sessionActive = false,
 }: Props) {
   const { client, settings } = usePrefs();
   const invoke = useObservation();
@@ -89,30 +97,77 @@ export function EmulatorScreenPanel({
       : 'h264';
 
   const [streamMode, setStreamMode] = useState<ScreenStreamMode>(preferredMode);
-  const [activeMode, setActiveMode] = useState<string>(preferredMode);
-  const [profiles, available] = useState<string[]>([]);
-  const [profile, pick] = useState('');
+  const [diagnostics, showDiagnostics] = useState(false);
   const [status, message] = useState('');
   const [busy, wait] = useState(false);
+  const switchingLocked = busy || externalBusy || sessionActive;
   const [refreshId, reconnect] = useState(0);
-  const [frame, setFrame] = useState(false);
-  const [reconnecting, setReconnecting] = useState(false);
-  const [fps, setFps] = useState(0);
-  const [dims, setDims] = useState<{ w: number; h: number } | null>(null);
-  const deviceDimsRef = useRef<{ w: number; h: number } | null>(null);
+  const hasDevice = client.isLive && Boolean(device) && !device.startsWith('sim-');
+  const canInput = hasDevice && !paused && settings.agent.permissionMode !== 'safeAudit';
+  const samplePackage = workspace ? workspacePackage?.trim() : '';
+  const appScope = JSON.stringify([device, instanceId, workspace, workspace ? samplePackage : pkg]);
+  const [runtime, setRuntime] = useState<(RuntimeCheck & { scope: string; checked: string }) | null>(null);
+  const info = runtime?.scope === appScope ? runtime : null;
+  const currentPackage = info?.packageName || samplePackage || (!workspace ? pkg : '') || '';
+  const canCheck = Boolean(instanceId && workspace && hasDevice);
+  const [moreActions, setMoreActions] = useState(false);
+  const [pending, setPending] = useState<{ action: ConfirmAction; scope: string } | null>(null);
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const confirmationScope = JSON.stringify([appScope, currentPackage, settings.agent.permissionMode, client.baseUrl, sessionActive]);
+  const allowed = (action: ConfirmAction) =>
+    canInput && !busy && !externalBusy && (!sessionActive || action === 'legacy');
+  const confirming = pending?.scope === confirmationScope && allowed(pending.action) ? pending.action : null;
+
+  useLayoutEffect(() => {
+    if (!pending) return;
+    const dialog = dialogRef.current;
+    if (!confirming || !dialog || !screenActive(dialog)) {
+      setPending(null);
+      return;
+    }
+    const cancel = () => {
+      dialog.close();
+      setPending(null);
+    };
+    const checkVisible = () => { if (!screenActive(dialog)) cancel(); };
+    const observer = new MutationObserver(checkVisible);
+    for (let el = dialog.parentElement; el; el = el.parentElement) {
+      observer.observe(el, { attributeFilter: ['inert', 'hidden', 'aria-hidden', 'style', 'class'] });
+    }
+    const intersection = new IntersectionObserver(([entry]) => { if (!entry.isIntersecting) cancel(); });
+    intersection.observe(dialog.parentElement!);
+    window.addEventListener('blur', cancel);
+    document.addEventListener('visibilitychange', checkVisible);
+    dialog.showModal();
+    return () => {
+      window.removeEventListener('blur', cancel);
+      document.removeEventListener('visibilitychange', checkVisible);
+      observer.disconnect();
+      intersection.disconnect();
+      dialog.close();
+    };
+  }, [pending, confirming]);
+  const checkVersion = useRef(0);
+  useEffect(() => {
+    setRuntime(null);
+    setMoreActions(false);
+    message('');
+    return () => { checkVersion.current++; };
+  }, [appScope]);
+  const { canvas, stageRef, deviceDims, frame, stats, note, error, retrying, base } =
+    useScreenStream(hasDevice && !paused ? device : '', streamMode, refreshId, instanceId);
+  const touch = useScreenTouch(device, base, canInput && Boolean(frame),
+    deviceDims, message, triggerRipple, instanceId);
+  const fallback = frame && frame.mode !== streamMode;
   const [kbFocused, setKbFocused] = useState(false);
   const [showTextBar, setShowTextBar] = useState(false);
   const [showMoreMenu, setShowMoreMenu] = useState(false);
   const [textInput, setTextInput] = useState('');
   const [ripple, setRipple] = useState<{ x: number; y: number; id: number } | null>(null);
-  const [bundledSandbox, setBundledSandbox] = useState(false);
-
-  const canvas = useRef<HTMLCanvasElement>(null);
-  const stageRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
-  const finger = useRef<{ x: number; y: number; t: number } | null>(null);
   const keyBuf = useRef('');
   const keyTimer = useRef<number | undefined>(undefined);
+  const keyboardGeneration = useRef(0);
 
   useEffect(() => {
     setStreamMode(preferredMode);
@@ -136,286 +191,21 @@ export function EmulatorScreenPanel({
     };
   }, [showMoreMenu]);
 
+  const showing = Boolean(frame);
   useEffect(() => {
-    let mounted = true;
-    void invoke<{ profiles: string[]; bundled?: boolean }>('emulator.detect')
-      .then((v) => {
-        if (mounted) {
-          const list = v.profiles || [];
-          setBundledSandbox(Boolean(v.bundled));
-          const sorted = list.includes('Megumin-Lab')
-            ? ['Megumin-Lab', ...list.filter((n) => n !== 'Megumin-Lab')]
-            : list;
-          available(sorted);
-          pick((old) => (sorted.includes(old) ? old : sorted[0] || ''));
-        }
-      })
-      .catch(() => {});
+    if (!showing) setKbFocused(false);
     return () => {
-      mounted = false;
-    };
-  }, [invoke, refreshId]);
-
-  const hasDevice = Boolean(device) && !device.startsWith('sim-');
-  const screenMaxSize = settings.runtime.screenMaxSize ?? 720;
-  const screenBitrateMbps = settings.runtime.screenBitrateMbps ?? 4;
-
-  // Resilient WebSocket display stream with automatic silent reconnect
-  useEffect(() => {
-    let live = true;
-    setFrame(false);
-    setReconnecting(false);
-    setFps(0);
-    setDims(null);
-    deviceDimsRef.current = null;
-    setActiveMode(streamMode);
-    if (!hasDevice || !client.isLive) return;
-
-    const webCodecsOk =
-      typeof window !== 'undefined' &&
-      'VideoDecoder' in window &&
-      'EncodedVideoChunk' in window;
-    const requestedMode: ScreenStreamMode =
-      streamMode === 'h264' && !webCodecsOk ? 'mjpeg' : streamMode;
-
-    let ws: WebSocket | null = null;
-    let retryTimer: number | undefined;
-    let retryDelay = 900;
-    let drawing = false;
-    let frameCount = 0;
-    let decoder: VideoDecoder | null = null;
-    let decoderConfigured = false;
-    let gotKeyframe = false;
-    let chunkIndex = 0;
-
-    const fpsTimer = window.setInterval(() => {
-      if (live) {
-        setFps(frameCount);
-        frameCount = 0;
-      }
-    }, 1000);
-
-    const drawSource = (src: CanvasImageSource, w: number, h: number) => {
-      const c = canvas.current;
-      if (!live || !c || !w || !h) return;
-      if (c.width !== w || c.height !== h) {
-        c.width = w;
-        c.height = h;
-        setDims({ w, h });
-      }
-      c.getContext('2d')?.drawImage(src, 0, 0);
-      frameCount++;
-      setFrame(true);
-      setReconnecting(false);
-    };
-
-    const closeDecoder = () => {
-      try {
-        decoder?.close();
-      } catch {
-        // ignore close error
-      }
-      decoder = null;
-      decoderConfigured = false;
-      gotKeyframe = false;
-    };
-
-    const ensureDecoder = (spsChunk: Uint8Array): boolean => {
-      if (!webCodecsOk) return false;
-      if (decoder && decoder.state === 'configured') return true;
-      try {
-        closeDecoder();
-        decoder = new VideoDecoder({
-          output: (vf) => {
-            try {
-              drawSource(
-                vf,
-                vf.displayWidth || vf.codedWidth,
-                vf.displayHeight || vf.codedHeight
-              );
-            } finally {
-              vf.close();
-            }
-          },
-          error: () => {
-            if (live && streamMode === 'h264') {
-              message('H.264 解码异常，已自动切换 JPEG 流');
-              setStreamMode('mjpeg');
-            }
-          },
-        });
-        decoder.configure({
-          codec: detectAvcCodec(spsChunk),
-          optimizeForLatency: true,
-        });
-        decoderConfigured = true;
-        return true;
-      } catch {
-        if (live && streamMode === 'h264') {
-          setStreamMode('mjpeg');
-        }
-        return false;
-      }
-    };
-
-    const connect = () => {
-      if (!live) return;
-      closeDecoder();
-      drawing = false;
-      const sock = new WebSocket(
-        client.baseUrl.replace(/^http/, 'ws') +
-          '/ws/screen/' +
-          encodeURIComponent(device) +
-          '?mode=' +
-          encodeURIComponent(requestedMode)
-      );
-      ws = sock;
-      sock.binaryType = 'arraybuffer';
-
-      sock.onopen = () => {
-        if (!live) return;
-        retryDelay = 900;
-      };
-
-      sock.onmessage = async (e) => {
-        if (!live || sock !== ws) return;
-        if (typeof e.data === 'string') {
-          try {
-            const parsed = JSON.parse(e.data) as {
-              type?: string;
-              mode?: string;
-              width?: number;
-              height?: number;
-              deviceWidth?: number;
-              deviceHeight?: number;
-              message?: string;
-              error?: string;
-            };
-            if (parsed.type === 'meta') {
-              if (parsed.mode) setActiveMode(parsed.mode);
-              if (parsed.deviceWidth && parsed.deviceHeight) {
-                deviceDimsRef.current = {
-                  w: parsed.deviceWidth,
-                  h: parsed.deviceHeight,
-                };
-              } else if (parsed.width && parsed.height) {
-                deviceDimsRef.current = {
-                  w: parsed.width,
-                  h: parsed.height,
-                };
-              }
-              if (parsed.width && parsed.height) {
-                setDims({ w: parsed.width, h: parsed.height });
-              }
-              setReconnecting(false);
-              message('');
-              return;
-            }
-            if (parsed.type === 'error' && (parsed.error || parsed.message)) {
-              message(parsed.error || parsed.message || '');
-              return;
-            }
-          } catch {
-            message(e.data);
-          }
-          return;
-        }
-
-        const buf = new Uint8Array(e.data as ArrayBuffer);
-        if (buf.length < 2) return;
-        const tag = buf[0];
-
-        if (tag === 0x01 || tag === 0x02) {
-          const nal = buf.subarray(1);
-          if (tag === 0x01) {
-            if (!ensureDecoder(nal)) return;
-            gotKeyframe = true;
-          }
-          if (
-            !decoderConfigured ||
-            !gotKeyframe ||
-            !decoder ||
-            decoder.state !== 'configured'
-          ) {
-            return;
-          }
-          if (decoder.decodeQueueSize > 6 && tag === 0x02) {
-            return;
-          }
-          try {
-            decoder.decode(
-              new EncodedVideoChunk({
-                type: tag === 0x01 ? 'key' : 'delta',
-                timestamp: chunkIndex++ * 33_333,
-                data: nal,
-              })
-            );
-          } catch {
-            if (live && streamMode === 'h264') {
-              setStreamMode('mjpeg');
-            }
-          }
-          return;
-        }
-
-        if (drawing) return;
-        drawing = true;
-        try {
-          let blob: Blob;
-          if (tag === 0x03) {
-            blob = new Blob([buf.subarray(1)], { type: 'image/jpeg' });
-          } else if (tag === 0x04) {
-            blob = new Blob([buf.subarray(1)], { type: 'image/png' });
-          } else if (buf[0] === 0xff && buf[1] === 0xd8) {
-            blob = new Blob([buf], { type: 'image/jpeg' });
-          } else {
-            blob = new Blob([buf], { type: 'image/png' });
-          }
-          const bmp = await createImageBitmap(blob);
-          try {
-            drawSource(bmp, bmp.width, bmp.height);
-          } finally {
-            bmp.close();
-          }
-        } catch (err) {
-          if (live) message(String(err));
-        } finally {
-          drawing = false;
-        }
-      };
-
-      sock.onclose = () => {
-        if (!live || sock !== ws) return;
-        setFps(0);
-        setReconnecting(true);
-        retryTimer = window.setTimeout(() => {
-          retryDelay = Math.min(Math.round(retryDelay * 1.4), 3500);
-          connect();
-        }, retryDelay);
-      };
-    };
-
-    connect();
-
-    return () => {
-      live = false;
-      window.clearInterval(fpsTimer);
-      if (retryTimer !== undefined) window.clearTimeout(retryTimer);
-      closeDecoder();
-      ws?.close();
-    };
-  }, [client, device, hasDevice, streamMode, refreshId, screenMaxSize, screenBitrateMbps]);
-
-  useEffect(() => {
-    return () => {
+      keyboardGeneration.current++;
       if (keyTimer.current !== undefined) window.clearTimeout(keyTimer.current);
+      keyBuf.current = '';
+      touch.cancel();
     };
-  }, []);
+  }, [showing, device, instanceId, canInput, touch.cancel]);
 
   async function send(path: string, args: Record<string, unknown>) {
     return client.requestJson<Record<string, unknown>>(path, {
       method: 'POST',
-      body: JSON.stringify({ ...args, deviceId: device }),
+      body: JSON.stringify({ ...args, deviceId: device, instanceId }),
     });
   }
 
@@ -426,23 +216,24 @@ export function EmulatorScreenPanel({
     }
     const text = keyBuf.current;
     keyBuf.current = '';
-    if (!text || !hasDevice) return;
+    if (!text || !canInput || !frame) return;
     void send('/api/dynamic/input', { action: 'text', text }).catch((err) =>
       message(err instanceof Error ? err.message : String(err))
     );
   }
 
   function handleCanvasKeyDown(e: ReactKeyboardEvent<HTMLCanvasElement>) {
-    if (!hasDevice) return;
+    if (!canInput || !frame) return;
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
       e.preventDefault();
       e.stopPropagation();
       flushKeyBuffer();
+      const generation = keyboardGeneration.current;
       void navigator.clipboard
         ?.readText()
         .then((clip) => {
           const clean = clip.replace(/[\r\n]+/g, ' ').slice(0, 2048);
-          if (clean) {
+          if (clean && generation === keyboardGeneration.current) {
             return send('/api/dynamic/input', { action: 'text', text: clean });
           }
         })
@@ -450,12 +241,12 @@ export function EmulatorScreenPanel({
       return;
     }
     if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === 'Tab') return;
 
     const specialMap: Record<string, string> = {
       Enter: 'enter',
       Backspace: 'del',
       Delete: 'forward_del',
-      Tab: 'tab',
       Escape: 'escape',
       ArrowUp: 'up',
       ArrowDown: 'down',
@@ -496,23 +287,6 @@ export function EmulatorScreenPanel({
     }
   }
 
-  function point(e: PointerEvent<HTMLCanvasElement>) {
-    const c = e.currentTarget;
-    if (!c.width || !c.height) return null;
-    const r = c.getBoundingClientRect();
-    const scale = Math.min(r.width / c.width, r.height / c.height);
-    const cx = (e.clientX - r.left - (r.width - c.width * scale) / 2) / scale;
-    const cy = (e.clientY - r.top - (r.height - c.height * scale) / 2) / scale;
-    if (cx < 0 || cy < 0 || cx >= c.width || cy >= c.height) return null;
-    const phys = deviceDimsRef.current;
-    const physW = phys && phys.w > 0 ? phys.w : c.width;
-    const physH = phys && phys.h > 0 ? phys.h : c.height;
-    return {
-      x: Math.floor((cx / c.width) * physW),
-      y: Math.floor((cy / c.height) * physH),
-    };
-  }
-
   function triggerRipple(clientX: number, clientY: number) {
     const rect = stageRef.current?.getBoundingClientRect();
     if (!rect) return;
@@ -524,79 +298,127 @@ export function EmulatorScreenPanel({
     );
   }
 
-  function up(e: PointerEvent<HTMLCanvasElement>) {
-    const end = point(e);
-    const start = finger.current;
-    finger.current = null;
-    if (!end || !start) return;
-    const moved = Math.hypot(end.x - start.x, end.y - start.y) > 10;
-    void send('/api/dynamic/input', {
-      action: moved ? 'swipe' : 'tap',
-      x: start.x,
-      y: start.y,
-      endX: end.x,
-      endY: end.y,
-      duration: Math.max(40, Date.now() - start.t),
-    }).catch((err) => message(err instanceof Error ? err.message : String(err)));
+  async function refreshRuntime(summary = '', confirmInstall = false) {
+    if (!canCheck) return;
+    const version = ++checkVersion.current;
+    message([summary, '正在核对安装和进程…'].filter(Boolean).join(' · '));
+    try {
+      const result = await invoke<RuntimeCheck>('emulator.sandbox_status', {
+        target: 'preset', instanceId, workspaceId: workspace,
+      });
+      if (version !== checkVersion.current) return;
+      if (result.instanceId !== instanceId || !result.packageName ||
+          (samplePackage && result.packageName !== samplePackage)) {
+        throw new Error('沙箱实例或样本包名不匹配，请重新确认选择');
+      }
+      setRuntime({
+        ...result, scope: appScope,
+        checked: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+      });
+      message(result.processId && confirmInstall ? '已核实应用正在运行。长按请按住画面，松开结束。' : summary);
+    } catch (err) {
+      if (version !== checkVersion.current) return;
+      setRuntime(null);
+      message([summary, '状态未确认，' + (err instanceof Error ? err.message : String(err))]
+        .filter(Boolean).join(' · '));
+    }
   }
 
-  async function launch(onDevice: boolean, startProxy = true, coldBoot = false) {
-    message(
-      coldBoot
-        ? '正在冷启动重启模拟器…'
-        : onDevice
-          ? '正在安装并启动当前 APK…'
-          : `正在启动 ${profile || 'Megumin-Lab'} 沙箱并自动配齐环境…`
-    );
+  // A session may have been created by a different dock panel.
+  useEffect(()=>{
+    if (sessionActive && canCheck && !paused) void refreshRuntime();
+  }, [sessionActive,canCheck,appScope,paused]);
+
+  async function launch(action: 'install' | 'start' | 'cold') {
+    const install = action === 'install';
+    const version = ++checkVersion.current;
+    setRuntime(null);
+    message(install ? '正在安装并启动当前 APK…' : '正在启动专属沙箱…');
     const result = await client.requestJson<{
-      deviceId: string;
+      deviceId?: string;
+      instanceId?: string;
       installed?: boolean;
       launched?: boolean;
+      booted?: boolean;
+      owned?: boolean;
+      failedSteps?: string[];
       launchError?: string;
-      proxyPort?: number;
       warning?: string;
     }>('/api/dynamic/quick-launch', {
       method: 'POST',
-      body: JSON.stringify(
-        onDevice
-          ? {
-              deviceId: device,
-              workspaceId: workspace || undefined,
-              startProxy,
-              autoSetup: true,
-            }
-          : {
-              profile: profile || undefined,
-              workspaceId: workspace || undefined,
-              startProxy,
-              autoSetup: true,
-              coldBoot,
-            }
-      ),
+      body: JSON.stringify(install
+        ? instanceId
+          ? { target: 'preset', instanceId, workspaceId: workspace }
+          : { target: 'custom', deviceId: device, workspaceId: workspace,
+              autoSetup: false, startProxy: false }
+        : { target: 'preset', coldBoot: action === 'cold' }),
     });
-    refresh();
-    choose(result.deviceId);
-    reconnect((n) => n + 1);
-    const proxyHint = result.proxyPort ? ` · 抓包 :${result.proxyPort}` : '';
-    message(
-      result.launchError ||
-        result.warning ||
-        (result.installed
-          ? `APK 已安装并启动${proxyHint}`
-          : `沙箱 ${result.deviceId} 已就绪${proxyHint}`)
-    );
+    if (version !== checkVersion.current) return;
+    const issue = result.launchError || result.warning ||
+      (result.failedSteps?.length ? '未通过检查 · ' + result.failedSteps.join('、') : '');
+    if (!install) {
+      if (!result.owned || !result.booted || !result.deviceId || !result.instanceId) {
+        throw new Error(issue || '未确认专属沙箱启动，保留当前设备选择');
+      }
+      choose(result.deviceId, result.instanceId);
+      reconnect((n) => n + 1);
+      message(issue || '专属沙箱已启动');
+      return;
+    }
+    if ((result.deviceId && result.deviceId !== device) || (instanceId && result.instanceId !== instanceId)) {
+      throw new Error('安装返回的设备与当前选择不匹配，运行状态未确认');
+    }
+    const summary = [
+      result.installed ? '已安装' : '安装未确认',
+      result.launched ? '已请求启动' : '启动请求未确认',
+      issue,
+    ].filter(Boolean).join(' · ');
+    if (canCheck) await refreshRuntime(summary, Boolean(result.installed && result.launched && !issue));
+    else message(summary + ' · 未核对进程');
+  }
+
+  function ask(action: ConfirmAction) {
+    if (allowed(action) && !pending) setPending({ action, scope: confirmationScope });
+  }
+
+  function confirmAction() {
+    const dialog = dialogRef.current;
+    if (!dialog?.open || !confirming || !screenActive(dialog)) return;
+    // Close synchronously so a second click cannot submit this decision again.
+    dialog.close();
+    setPending(null);
+    if (confirming === 'install' || confirming === 'cold') {
+      void run(() => launch(confirming));
+    } else if (confirming === 'legacy') {
+      if (frame && touch.unsupported && !touch.legacy) touch.toggleLegacy();
+    } else if (confirming === 'stop') {
+      void run(async () => {
+        const version = ++checkVersion.current;
+        await invoke('emulator.stop', { deviceId: device, instanceId });
+        if (version !== checkVersion.current) return;
+        choose('');
+        message(`已关闭 ${device}`);
+      });
+    } else {
+      const done = { restart: '已请求重启', force_stop: '已请求停止', clear_data: '已请求清除数据' };
+      void run(() => appAction(confirming, done[confirming]));
+    }
   }
 
   async function appAction(
     action: 'launch' | 'restart' | 'force_stop' | 'clear_data',
     doneMsg: string
   ) {
+    const version = ++checkVersion.current;
+    setRuntime(null);
     await send('/api/dynamic/app-action', {
       action,
       workspaceId: workspace || undefined,
-      packageName: pkg || undefined,
+      packageName: currentPackage || undefined,
     });
-    message(doneMsg);
+    if (version !== checkVersion.current) return;
+    if (canCheck) await refreshRuntime(doneMsg);
+    else message(doneMsg);
   }
 
   async function sendText() {
@@ -609,13 +431,15 @@ export function EmulatorScreenPanel({
     });
   }
 
-  const sendKey = (key: string) =>
+  function sendKey(key: string) {
+    if (!canInput) return;
     void send('/api/dynamic/input', { action: 'key', key }).catch((err) =>
       message(err instanceof Error ? err.message : String(err))
     );
+  }
 
   return (
-    <section className="d-screen">
+    <section className="d-screen screen-panel">
       {/* Slim Phone Header */}
       <div className="d-bar" style={{ gap: 6 }}>
         <Smartphone size={14} style={{ color: 'var(--accent)', flexShrink: 0 }} />
@@ -623,12 +447,15 @@ export function EmulatorScreenPanel({
           className="ui-select"
           aria-label="选择设备"
           value={device}
-          onChange={(e) => choose(e.target.value)}
+          disabled={switchingLocked}
+          title={sessionActive ? '请先断开当前会话再切换投屏设备' : '手动选择投屏设备'}
+          onChange={(e) => { message(''); choose(e.target.value); }}
           style={{ flex: 1, minWidth: 90, height: 26 }}
         >
-          {!devices.length && <option value="">未连接设备</option>}
+          <option value="">选择投屏设备</option>
+          {device && !devices.some((d) => d.id === device) && <option value={device}>{device}</option>}
           {devices.map((d) => (
-            <option key={d.id} value={d.id}>
+            <option key={d.id} value={d.id} disabled={d.status === 'offline'}>
               {d.id.startsWith('emulator-') ? `${d.id} · ${d.name}` : d.name}
             </option>
           ))}
@@ -637,7 +464,8 @@ export function EmulatorScreenPanel({
         <button
           type="button"
           className="ui-btn sm icon-only"
-          title="刷新并重连画面"
+          title="刷新设备列表并重连画面"
+          aria-label="刷新设备列表并重连画面"
           onClick={() => {
             refresh();
             reconnect((n) => n + 1);
@@ -657,8 +485,8 @@ export function EmulatorScreenPanel({
             <Settings2 size={13} />
           </button>
           {showMoreMenu && (
-            <div className="dock-menu align-right" style={{ minWidth: 210 }}>
-              <div className="menu-group-label">投屏流模式</div>
+            <div className="dock-menu align-right screen-menu">
+              <div className="menu-group-label">投屏画质</div>
               {(['h264', 'mjpeg', 'png'] as ScreenStreamMode[]).map((m) => (
                 <button
                   type="button"
@@ -671,55 +499,33 @@ export function EmulatorScreenPanel({
                 >
                   <span>
                     {m === 'h264'
-                      ? 'H.264 流畅流（推荐）'
+                      ? 'H.264 视频（推荐）'
                       : m === 'mjpeg'
-                        ? 'JPEG 兼容高速流'
-                        : 'PNG 无损帧流'}
+                        ? 'JPEG 兼容模式'
+                        : 'PNG 无损截图'}
                   </span>
                   {streamMode === m && <small style={{ color: 'var(--accent)' }}>✓</small>}
                 </button>
               ))}
-              {profiles.length > 0 && (
-                <>
-                  <div className="menu-group-label">启动指定模拟器</div>
-                  {profiles.map((pName) => (
-                    <button
-                      type="button"
-                      key={pName}
-                      onClick={() => {
-                        pick(pName);
-                        setShowMoreMenu(false);
-                        void run(() => launch(false, true, false));
-                      }}
-                    >
-                      <span>{pName === 'Megumin-Lab' ? 'Megumin-Lab (内置)' : pName}</span>
-                      <small>启动</small>
-                    </button>
-                  ))}
-                </>
-              )}
               {hasDevice && device.startsWith('emulator-') && (
                 <>
-                  <div className="menu-group-label">卡顿恢复</div>
+                  <div className="menu-group-label">模拟器</div>
                   <button
                     type="button"
+                    disabled={!canInput || switchingLocked}
                     onClick={() => {
                       setShowMoreMenu(false);
-                      void run(() => launch(false, true, true));
+                      ask('cold');
                     }}
                   >
-                    <span>冷启动重启模拟器</span>
-                    <small>解卡</small>
+                    <span>冷启动专属沙箱…</span>
                   </button>
                   <button
                     type="button"
+                    disabled={!canInput || switchingLocked}
                     onClick={() => {
                       setShowMoreMenu(false);
-                      void run(async () => {
-                        await invoke('emulator.stop', { deviceId: device });
-                        refresh();
-                        message(`已关闭 ${device}`);
-                      });
+                      ask('stop');
                     }}
                   >
                     <span style={{ color: 'var(--danger)' }}>关闭当前模拟器</span>
@@ -760,16 +566,17 @@ export function EmulatorScreenPanel({
                 ? [
                     {
                       id: 'scr-cold-reboot',
-                      label: '冷启动重启模拟器（卡顿恢复）',
+                      label: '冷启动专属沙箱…',
+                      disabled: !canInput || switchingLocked,
                       icon: <RefreshCw size={13} />,
-                      onSelect: () => void run(() => launch(false, true, true)),
+                      onSelect: () => ask('cold'),
                     },
                   ]
                 : []),
               { type: 'separator', id: 'sep-scr-mode' },
               ...(
                 [
-                  ['h264', 'H.264 流畅流'],
+                  ['h264', 'H.264 视频'],
                   ['mjpeg', 'JPEG 兼容流'],
                   ['png', 'PNG 无损流'],
                 ] as [ScreenStreamMode, string][]
@@ -784,28 +591,34 @@ export function EmulatorScreenPanel({
                 id: 'scr-back',
                 label: '返回 (Back)',
                 icon: <ArrowLeft size={13} />,
-                disabled: !hasDevice,
+                disabled: !canInput,
                 onSelect: () => sendKey('back'),
               },
               {
                 id: 'scr-home',
                 label: '主屏幕 (Home)',
                 icon: <Home size={13} />,
-                disabled: !hasDevice,
+                disabled: !canInput,
                 onSelect: () => sendKey('home'),
+              },
+              {
+                id: 'scr-tab',
+                label: '发送 Tab 键',
+                disabled: !canInput,
+                onSelect: () => sendKey('tab'),
               },
               {
                 id: 'scr-rotate',
                 label: '旋转屏幕',
                 icon: <RotateCw size={13} />,
-                disabled: !hasDevice,
+                disabled: !canInput,
                 onSelect: () => sendKey('rotate'),
               },
               {
                 id: 'scr-notif',
                 label: '下拉通知栏',
                 icon: <Bell size={13} />,
-                disabled: !hasDevice,
+                disabled: !canInput,
                 onSelect: () => sendKey('notifications'),
               },
             ],
@@ -815,29 +628,17 @@ export function EmulatorScreenPanel({
       >
         <canvas
           ref={canvas}
-          tabIndex={0}
+          tabIndex={canInput ? 0 : -1}
           aria-label="设备实时画面（点击后可直接键盘输入）"
           hidden={!frame}
           onFocus={() => setKbFocused(true)}
           onBlur={() => {
+            touch.cancel();
             flushKeyBuffer();
             setKbFocused(false);
           }}
           onKeyDown={handleCanvasKeyDown}
-          onPointerDown={(e) => {
-            if (e.button !== 0) return;
-            e.currentTarget.focus({ preventScroll: true });
-            const p = point(e);
-            if (p) {
-              e.currentTarget.setPointerCapture(e.pointerId);
-              finger.current = { ...p, t: Date.now() };
-              triggerRipple(e.clientX, e.clientY);
-            }
-          }}
-          onPointerUp={up}
-          onPointerCancel={() => {
-            finger.current = null;
-          }}
+          {...touch.handlers}
         />
         {ripple && (
           <span
@@ -846,71 +647,80 @@ export function EmulatorScreenPanel({
             style={{ left: ripple.x, top: ripple.y }}
           />
         )}
-        {frame && (
-          <div className="screen-hud">
-            <span style={{ color: reconnecting ? '#f59e0b' : '#34d399' }}>●</span>
-            <span>{reconnecting ? '重连中…' : activeMode.toUpperCase()}</span>
-            {!reconnecting && (
-              <>
-                <span>·</span>
-                <span>{fps} FPS</span>
-              </>
-            )}
-            {dims && (
-              <>
-                <span>·</span>
-                <span>
-                  {dims.w}×{dims.h}
-                </span>
-              </>
-            )}
-            {kbFocused && (
-              <>
-                <span>·</span>
-                <span style={{ color: '#f6d27a', display: 'inline-flex', alignItems: 'center', gap: 3 }}>
-                  <Keyboard size={11} /> 键盘
-                </span>
-              </>
-            )}
-          </div>
-        )}
         {!frame && (
           <div className="screen-empty">
-            <MonitorPlay size={34} style={{ color: 'var(--accent)' }} />
-            <strong>
-              {hasDevice
-                ? '正在连接设备画面…'
-                : bundledSandbox
-                  ? '一键启动专属沙箱'
-                  : '启动或连接 Android 设备'}
-            </strong>
+            <MonitorPlay size={30} style={{ color: 'var(--accent)' }} />
+            <strong>{hasDevice ? retrying ? '正在重新连接…' : '等待设备画面…' : '设备投屏'}</strong>
             <span>
-              {hasDevice
-                ? `正在连接 ${device} (${MODE_LABELS[streamMode]})`
-                : '自动后台启动模拟器、配齐 Root / 系统 CA / Frida 并开启抓包，直接在此点按操作手机。'}
+              {hasDevice ? error || device + ' · ' + MODE_LABELS[streamMode]
+                : client.isLive ? '启动专属沙箱，或刷新列表后选择已连接的设备。'
+                : '预览模式下无法连接设备。'}
             </span>
-            {!hasDevice && (profiles.length > 0 || bundledSandbox) && (
+            {!hasDevice && client.isLive && (
               <button
                 type="button"
-                className="ui-btn success"
-                disabled={busy}
-                style={{ marginTop: 6 }}
-                onClick={() =>
-                  onQuickStart
-                    ? onQuickStart(true)
-                    : void run(() => launch(false, true, false))
-                }
+                className="ui-btn primary"
+                disabled={switchingLocked || settings.agent.permissionMode === 'safeAudit'}
+                onClick={() => onQuickStart ? onQuickStart(false) : void run(() => launch('start'))}
               >
                 <Play size={13} />
-                {busy ? '正在启动沙箱…' : '一键启动沙箱 + 抓包'}
+                {busy || externalBusy ? '处理中…' : '启动专属沙箱'}
               </button>
+            )}
+            {hasDevice && retrying && (
+              <button className="ui-btn sm" onClick={() => reconnect((n) => n + 1)}>立即重连</button>
             )}
           </div>
         )}
       </div>
+      {frame && (
+        <div className="screen-performance">
+          <button type="button" className="raw-btn" aria-label="投屏性能详情"
+            title="显示投屏性能详情" aria-expanded={diagnostics} onClick={() => showDiagnostics(!diagnostics)}>
+            <span>{MODE_LABELS[frame.mode]}{fallback ? ' 兼容帧' : ''}</span>
+            <span>{stats.fps ? stats.fps + ' FPS' : '等待新帧'}</span>
+            <span>{canInput ? touch.inputMode : '只读'}</span>
+            {kbFocused && <Keyboard size={12} />}
+            <span>{diagnostics ? '收起' : '详情'}</span>
+          </button>
+          {fallback && (
+            <button type="button" className="ui-btn sm" onClick={() => reconnect((n) => n + 1)}>
+              重试 {MODE_LABELS[streamMode]}
+            </button>
+          )}
+          {canInput && touch.retry && (
+            <button type="button" className="ui-btn sm" onClick={touch.retry}>重试拖动</button>
+          )}
+          {canInput && (touch.unsupported || touch.legacy) && (
+            <button type="button" className="ui-btn sm" disabled={!allowed('legacy') && !touch.legacy}
+              onClick={() => touch.legacy ? touch.toggleLegacy() : ask('legacy')}>
+              {touch.legacy ? '关闭分段滚动' : '分段滚动…'}
+            </button>
+          )}
+          {canInput && touch.inputMode === '实时拖动' && (
+            <div className="screen-input-notice">
+              移出或取消会松手，可能触发点击。
+            </div>
+          )}
+          {diagnostics && (
+            <div className="screen-metrics">
+              <div>画面 {frame.w}×{frame.h} · 接收 {stats.received} 帧/秒 · 绘制 {stats.fps} 帧/秒</div>
+              <div>解码排队 {stats.queue} · 跳过约 {stats.skipped} 帧 · 本机绘制 {stats.fps ? stats.drawMs + ' ms' : '—'}</div>
+              <div>最近触控往返 {touch.latency.current == null ? '—' : touch.latency.current + ' ms'}</div>
+              {note && <div>{note}</div>}
+              {fallback && !note && <div>当前显示兼容截图。视频首帧可能仍在等待画面变化。</div>}
+              {canInput && touch.reason && touch.inputMode !== '实时拖动' && <div>{touch.reason}</div>}
+              {canInput && touch.inputMode === '实时拖动' && <div>离开画面或取消会释放触点，应用可能按松手处理，不能保证 Android 收到 ACTION_CANCEL。</div>}
+              {canInput && touch.inputMode === '兼容滑动' && <div>松开后执行滑动。</div>}
+              {touch.inputMode === '分段滚动' && <div>分段执行短滑动，仅适合滚动列表。取消只停止后续滑动。</div>}
+              <div>静止画面可能没有新帧。接收快、绘制慢时可降低分辨率。若模拟器窗口也卡顿，请检查主机负载和模拟器图形设置。</div>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Compact Hardware Navigation Bar */}
-      <div className="device-nav-bar">
+      {hasDevice && <div className="device-nav-bar">
         <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
           {(
             [
@@ -925,7 +735,7 @@ export function EmulatorScreenPanel({
               key={k}
               title={title}
               aria-label={title}
-              disabled={!hasDevice}
+              disabled={!canInput}
               onClick={() => sendKey(k)}
             >
               <Icon size={14} />
@@ -939,7 +749,7 @@ export function EmulatorScreenPanel({
             className="ui-btn sm icon-only"
             aria-pressed={showTextBar}
             title="展开文字输入框（或直接点击画面打字）"
-            disabled={!hasDevice}
+            disabled={!canInput}
             onClick={() => setShowTextBar((v) => !v)}
           >
             <Keyboard size={13} />
@@ -948,7 +758,7 @@ export function EmulatorScreenPanel({
             type="button"
             className="ui-btn sm icon-only"
             title="旋转屏幕"
-            disabled={!hasDevice}
+            disabled={!canInput}
             onClick={() => sendKey('rotate')}
           >
             <RotateCw size={13} />
@@ -957,7 +767,7 @@ export function EmulatorScreenPanel({
             type="button"
             className="ui-btn sm icon-only"
             title="电源 / 亮屏"
-            disabled={!hasDevice}
+            disabled={!canInput}
             onClick={() => sendKey('power')}
           >
             <Power size={13} />
@@ -974,7 +784,7 @@ export function EmulatorScreenPanel({
             <Camera size={13} />
           </button>
         </div>
-      </div>
+      </div>}
 
       {/* Collapsible Text Input Bar */}
       {showTextBar && (
@@ -990,78 +800,82 @@ export function EmulatorScreenPanel({
             style={{ flex: 1, height: 26 }}
             placeholder="发送文字到设备 (回车提交)…"
             value={textInput}
-            disabled={!hasDevice || busy}
+            disabled={!canInput || busy}
             onChange={(e) => setTextInput(e.target.value)}
           />
           <button
             type="submit"
             className="ui-btn sm primary"
-            disabled={!hasDevice || busy || !textInput.trim()}
+            disabled={!canInput || busy || !textInput.trim()}
           >
             <Send size={12} /> 发送
           </button>
         </form>
       )}
 
-      {/* Slim App Lifecycle Row (only when device connected) */}
       {hasDevice && (workspace || pkg) && (
         <div className="device-action-dock">
+          <div className="screen-app-id">
+            <span>{workspace ? '当前样本' : '所选应用'}</span>
+            <code title={currentPackage}>{currentPackage || '包名待核对'}</code>
+          </div>
+          {canCheck && (
+            <div className="screen-app-check" role="status">
+              <span>{info?.installed === true ? '已安装' : info?.installed === false ? '未安装' : '安装未核对'}</span>
+              <span>{info?.processId && info.processId > 0 ? '运行中 · PID ' + info.processId
+                : info?.installed === true && info.processId === null ? '未检测到进程' : '进程未确认'}</span>
+              {info && <time title="最近一次状态检查">{info.checked}</time>}
+            </div>
+          )}
           <div className="device-action-row">
             {workspace ? (
-              <button
-                type="button"
-                className="ui-btn sm primary"
-                disabled={busy}
-                onClick={() => void run(() => launch(true, true, false))}
-                title="安装当前 APK 并启动"
-              >
+              <button type="button" className="ui-btn sm primary"
+                disabled={!canInput || switchingLocked}
+                onClick={() => ask('install')}>
                 <Upload size={12} /> 安装并启动
               </button>
             ) : (
-              <button
-                type="button"
-                className="ui-btn sm success"
-                disabled={busy || !pkg}
-                onClick={() =>
-                  void run(() => appAction('launch', '已启动应用'))
-                }
-              >
-                <Play size={12} /> 启动
+              <button type="button" className="ui-btn sm primary"
+                disabled={!canInput || switchingLocked || !currentPackage}
+                onClick={() => void run(() => appAction('launch', '已请求启动'))}>
+                <Play size={12} /> 启动应用
               </button>
             )}
-            <button
-              type="button"
-              className="ui-btn sm"
-              disabled={busy || (!workspace && !pkg)}
-              onClick={() =>
-                void run(() => appAction('restart', '已重启应用'))
-              }
-              title="重启当前应用"
-            >
-              <RefreshCw size={12} /> 重启
-            </button>
-            <button
-              type="button"
-              className="ui-btn sm danger"
-              disabled={busy || (!workspace && !pkg)}
-              onClick={() =>
-                void run(() => appAction('force_stop', '已强停应用'))
-              }
-            >
-              <Square size={11} /> 强停
-            </button>
-            <button
-              type="button"
-              className="ui-btn sm"
-              disabled={busy || (!workspace && !pkg)}
-              onClick={() =>
-                void run(() => appAction('clear_data', '已清空应用数据'))
-              }
-              title="清除缓存与本地数据"
-            >
-              <Eraser size={12} /> 清数据
+            {canCheck && (
+              <button type="button" className="ui-btn sm" disabled={busy}
+                onClick={() => void run(() => refreshRuntime())}>
+                <RefreshCw size={12} /> 刷新运行状态
+              </button>
+            )}
+            <button type="button" className="ui-btn sm" aria-expanded={moreActions}
+              onClick={() => setMoreActions(!moreActions)}>
+              {moreActions ? '收起操作' : '更多操作'}
             </button>
           </div>
+          {moreActions && (
+            <div className="device-action-row screen-extra-actions">
+              {workspace && (
+                <button type="button" className="ui-btn sm"
+                  disabled={!canInput || switchingLocked || info?.installed === false}
+                  onClick={() => void run(() => appAction('launch', '已请求启动'))}>
+                  <Play size={12} /> 启动应用
+                </button>
+              )}
+              {([
+                ['restart', RefreshCw],
+                ['force_stop', Square],
+                ['clear_data', Eraser],
+              ] as const).map(([action, Icon]) => (
+                <button type="button" key={action}
+                  className={'ui-btn sm' + (action === 'restart' ? '' : ' danger')}
+                  disabled={!canInput || switchingLocked || !currentPackage || info?.installed === false}
+                  title={currentPackage || '请先核对应用包名'}
+                  onClick={() => ask(action)}>
+                  <Icon size={12} /> {confirmations[action][0]}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -1078,6 +892,26 @@ export function EmulatorScreenPanel({
         >
           {status}
         </div>
+      )}
+      {confirming && (
+        <dialog className="screen-confirm" ref={dialogRef} data-action={confirming}
+          aria-label={confirmations[confirming][0]} aria-modal="true"
+          onCancel={(event) => { event.preventDefault(); setPending(null); }}
+          onClick={(event) => { if (event.target === event.currentTarget) setPending(null); }}>
+          <div>
+            <strong>{confirmations[confirming][0]}</strong>
+            <span>{confirming === 'cold' && !instanceId ? '目标设备 · 专属沙箱' : '目标设备 · ' + device}</span>
+            {confirming !== 'cold' && confirming !== 'stop' && confirming !== 'legacy' && (
+              <code>{currentPackage || '当前 APK · 包名未确认'}</code>
+            )}
+            <p>{confirmations[confirming][1]}</p>
+            <footer>
+              <button type="button" className="ui-btn" onClick={() => setPending(null)}>取消</button>
+              <button type="button" className={'ui-btn ' + (confirming === 'install' || confirming === 'legacy' ? 'primary' : 'danger')}
+                onClick={confirmAction}>确认{confirmations[confirming][0]}</button>
+            </footer>
+          </div>
+        </dialog>
       )}
     </section>
   );

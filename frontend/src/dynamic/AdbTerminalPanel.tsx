@@ -1,3 +1,4 @@
+import {DeviceChecks} from './PresetDiagnostics';
 import { useEffect, useRef, useState } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
@@ -15,7 +16,7 @@ const QUICK_COMMANDS: [string, string][] = [
   ['getprop ro.build.version.release && getprop ro.product.cpu.abi', '系统信息'],
 ];
 
-export function AdbTerminalPanel({ device }: { device: string }) {
+export function AdbTerminalPanel({ device,instanceId,workspace }: { device: string; instanceId?:string; workspace?:string }) {
   const { client, settings, load } = usePrefs();
   const ctxMenu = useContextMenu();
   const node = useRef<HTMLDivElement>(null);
@@ -76,7 +77,7 @@ export function AdbTerminalPanel({ device }: { device: string }) {
       ws = new WebSocket(
         client.baseUrl.replace(/^http/, 'ws') +
           '/ws/terminal?deviceId=' +
-          encodeURIComponent(device)
+          encodeURIComponent(device)+(instanceId?"&instanceId="+encodeURIComponent(instanceId):"")
       );
       ws.onopen = () => {
         if (!live) return;
@@ -143,7 +144,7 @@ export function AdbTerminalPanel({ device }: { device: string }) {
       ws?.close();
       term.dispose();
     };
-  }, [client, device, hasDevice, safeAuditLocked, reconnectTick]);
+  }, [client, device, instanceId, hasDevice, safeAuditLocked, reconnectTick]);
 
   return (
     <section className="d-terminal">
@@ -164,23 +165,17 @@ export function AdbTerminalPanel({ device }: { device: string }) {
           </button>
         </div>
       )}
-      <div className="d-bar">
+      {instanceId&&hasDevice&&!safeAuditLocked&&<DeviceChecks key={JSON.stringify([device,instanceId,workspace])} device={device} instanceId={instanceId} workspace={workspace}/>}
+      <div className="d-bar terminal-controls">
         <SquareTerminal size={14} style={{ color: 'var(--accent)', flexShrink: 0 }} />
         <span className={`ui-badge ${ready ? 'ok' : ''}`}>
           {ready ? '● 已连接' : '○ 未连接'}
         </span>
-        {QUICK_COMMANDS.map(([cmd, label]) => (
-          <button
-            type="button"
-            className="ui-btn sm"
-            key={label}
-            disabled={!ready}
-            title={cmd}
-            onClick={() => sendCmd.current(cmd + '\n')}
-          >
-            {label}
-          </button>
-        ))}
+        <select className="ui-input" aria-label="原有终端快捷项" disabled={!ready} value="" onChange={e=>{const entry=QUICK_COMMANDS.find(v=>v[1]===e.target.value);if(entry)sendCmd.current(entry[0]+'\n')}}>
+          <option value="">终端快捷项…</option>
+          <optgroup label="进程与应用">{QUICK_COMMANDS.slice(0,3).map(([cmd,label])=><option key={label} value={label} title={cmd}>{label}</option>)}</optgroup>
+          <optgroup label="系统与显示">{QUICK_COMMANDS.slice(3).map(([cmd,label])=><option key={label} value={label} title={cmd}>{label}</option>)}</optgroup>
+        </select>
         <div style={{ marginLeft: 'auto', display: 'flex', gap: 5 }}>
           <button
             type="button"

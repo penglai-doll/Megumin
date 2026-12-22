@@ -85,7 +85,7 @@ export function ProjectTree({ws,notes,navigate,file,signature,notify,onAskAi}:{w
       for(const c of children.get('')||[])addClass(c,2);
     }
   }
-  if(group('resources','资源与原生库','resource')){
+  if(!/\.dex$/i.test(ws.fileName)&&group('resources','资源与原生库','resource')){
     const files=ws.files.filter(f=>!['dex','signature'].includes(f.kind));
     for(const name of ['AndroidManifest.xml','resources.arsc'])if(files.some(f=>f.path===name))leaf(name,name,'file',1,()=>file(name),undefined,(e)=>ctxMenu.open(e,[
       { id:'open-f', label:'打开查看', icon:<Search size={13}/>, onSelect:()=>file(name) },
@@ -98,7 +98,7 @@ export function ProjectTree({ws,notes,navigate,file,signature,notify,onAskAi}:{w
       ], f.path.split('/').pop()));
     }
   }
-  if(group('signature','APK 签名与摘要','signature'))leaf('cert','证书与 SHA-256','file',1,signature);
+  if(!/\.dex$/i.test(ws.fileName)&&group('signature','APK 签名与摘要','signature'))leaf('cert','证书与 SHA-256','file',1,signature);
   if(group('notes','审计告警与书签','bookmark')){
     for(const f of ws.findings)leaf(f.id,f.title,'file',1,()=>f.location.className?navigate(f.location.className,f.location.line):file(f.location.file));
     for(const n of notes.filter(v=>v.kind==='bookmark'))leaf(n.className+n.line,n.text||n.className+' · L'+n.line,'bookmark',1,()=>navigate(n.className,n.line,n.symbol));

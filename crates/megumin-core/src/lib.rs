@@ -334,6 +334,12 @@ impl MeguminKernel {
             ensure!(!ctx.cancel.is_cancelled(), "tool call cancelled");
             let (p, enabled, t) = found.context("unknown tool")?;
             ensure!(enabled, "plugin disabled");
+            if ctx.active.as_ref().is_some_and(|w| w.snapshot.read().standalone_dex()) {
+                ensure!(matches!(t.permission_scope.as_str(),"ReadStatic"|"WriteAnnotation")
+                    && !tool_id.starts_with("apk.") && !tool_id.starts_with("elf.") && !tool_id.starts_with("rules.") && tool_id!="static.resources"
+                    || matches!(tool_id, "dynamic.detach" | "traffic.stop_proxy" | "synergy.stop"),
+                    "独立 DEX 没有可安装应用、清单和资源，仅支持静态代码工具");
+            }
             ensure!(
                 self.allowed(source, &t),
                 "permission denied for {}",
@@ -437,10 +443,19 @@ impl MeguminKernel {
         let ctx = self.context_for(Some(w.clone()));
         ctx.hook(HookPoint::PreWorkspaceLoad, &mut json!({"fileName":name}))?;
         let report = explosion::execute(self, &ctx, false, false).await?;
+        if report.status != "completed" && w.snapshot.read().standalone_dex() {
+            let cause=report.stages.iter().find(|s|s.status=="failed").map(|s|s.summary.as_str()).unwrap_or("索引未完成");
+            bail!("无法打开独立 DEX。{}",cause);
+        }
         ensure!(report.status == "completed", "{}", report.executive_summary);
         let snap = w.snapshot.read().clone();
         ensure!(
-            !snap.summary.package_name.is_empty(),
+            if snap.standalone_dex() {
+                snap.files.len() == 1 && snap.files[0].kind == "dex"
+                    && report.stages.iter().any(|s| s.id == "stage.dex_index" && s.status == "completed")
+            } else {
+                !snap.summary.package_name.is_empty()
+            },
             "manifest not decoded"
         );
         ctx.hook(HookPoint::PostWorkspaceLoad, &mut json!({"id":snap.id}))?;
@@ -455,6 +470,7 @@ impl MeguminKernel {
     pub async fn explosion(&self, ai: bool) -> Result<ExplosionReport> {
         let _guard = self.mutation.lock().await;
         let orig = self.active().context("load an APK first")?;
+        ensure!(!orig.snapshot.read().standalone_dex(), "独立 DEX 仅支持静态代码阅读与搜索");
         let meta = {
             let s = orig.snapshot.read();
             WorkspaceSnapshot {
@@ -496,7 +512,7 @@ fn redact(v: &mut Value) {
     match v {
         Value::Object(m) => {
             for (k, v) in m {
-                if ["apikey", "authorization", "password", "customscript", "upstreamproxy", "httpproxy"]
+                if ["databasebase64", "apikey", "authorization", "password", "customscript", "upstreamproxy", "httpproxy"]
                     .contains(&k.to_ascii_lowercase().as_str())
                 {
                     *v = json!("[redacted]");

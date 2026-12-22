@@ -1,3 +1,4 @@
+mod readonly;
 use super::{adb::AdbClient, screen::local_device};
 use megumin_plugin_api::*;
 const ID: &str = "plugin.dynamic-frameworks";
@@ -130,7 +131,7 @@ impl MeguminPlugin for Frameworks {
                     "读取当前模拟器的框架诊断信息",
                     "dynamic",
                     "DynamicObserve",
-                    json!({"deviceId":{"type":"string"}}),
+                    json!({"deviceId":{"type":"string"},"instanceId":{"type":"string"}}),
                     &["deviceId"],
                 )
             })
@@ -167,9 +168,13 @@ impl MeguminPlugin for Frameworks {
         ]);
         tools
     }
-    async fn invoke_tool(&self, id: &str, a: Value, _: &ToolContext) -> Result<Value> {
+    async fn invoke_tool(&self, id: &str, a: Value, c: &ToolContext) -> Result<Value> {
         let device = string_arg(&a, "deviceId")?;
         ensure!(local_device(device), "无效设备序列号");
+        if let Some(generation) = a["instanceId"].as_str() {
+            ensure!(id.starts_with("frameworks."), "专属沙箱只允许只读诊断");
+            return readonly::inspect(c,device,id,generation).await;
+        }
         let adb = AdbClient::default();
         match id {
             "framework.toggle_magisk_module" => {
@@ -264,11 +269,11 @@ impl MeguminPlugin for Frameworks {
         }
         if id == "frameworks.logs" {
             return Ok(
-                json!({"text":adb.shell(device,"shell:logcat -d -t 120 -s LSPosed:I Magisk:I LSPManager:I").await?}),
+                readonly::logs(&adb.shell(device,"shell:logcat -d -t 120 -s LSPosed:I Magisk:I LSPManager:I").await?,false),
             );
         }
         ensure!(id == "frameworks.modules", "未知框架诊断");
-        let raw=match admin(&adb,device,"if test -r /data/adb/modules && test -x /data/adb/modules; then echo ACCESSIBLE; for d in /data/adb/modules/*; do if test -r \"$d/module.prop\"; then echo MODULE; grep -E '^(id|name|version|author|description)=' \"$d/module.prop\"; if test -e \"$d/disable\"; then echo enabled=false; else echo enabled=true; fi; fi; done; fi").await {
+        let raw=match adb.shell(device,"shell:if test -r /data/adb/modules && test -x /data/adb/modules; then echo ACCESSIBLE; for d in /data/adb/modules/*; do if test -r \"$d/module.prop\"; then echo MODULE; grep -E '^(id|name|version|author|description)=' \"$d/module.prop\"; if test -e \"$d/disable\"; then echo enabled=false; else echo enabled=true; fi; fi; done; fi").await {
             Ok(raw) => raw,
             Err(e) => return Ok(json!({"readable":false,"modules":[],"note":e.to_string()})),
         };
@@ -282,6 +287,6 @@ impl MeguminPlugin for Frameworks {
             }
             modules.push(obj)
         }
-        Ok(json!({"readable":raw.starts_with("ACCESSIBLE"),"modules":modules}))
+        Ok(json!({"readable":raw.starts_with("ACCESSIBLE"),"modules":modules,"state":if raw.starts_with("ACCESSIBLE"){"readable"}else{"unavailable"}}))
     }
 }

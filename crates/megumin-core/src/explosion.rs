@@ -9,11 +9,13 @@ pub async fn execute(
     let start = Instant::now();
     let started_at = now();
     let run = id("exp");
+    let standalone=ctx.workspace()?.snapshot.read().standalone_dex();
     let mut stages = Vec::new();
     let mut jobs = Vec::new();
     let mut ids = BTreeSet::new();
     for plugin in &ctx.hooks {
         for spec in plugin.explosion_stages() {
+            if standalone && !matches!(spec.id.as_str(), "stage.unseal" | "stage.dex_index") { continue; }
             if !ai && spec.id == "stage.ai_verdict" {
                 continue;
             }
@@ -100,7 +102,7 @@ pub async fn execute(
         }
     }
     notify(&stages);
-    let dynamic_triage = if events
+    let dynamic_triage = if events && !standalone
         && ctx.settings.analysis.include_quick_dynamic
         && stages.iter().all(|s| s.status == "completed")
     {

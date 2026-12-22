@@ -133,22 +133,23 @@ pub async fn load_path(k: &MeguminKernel, p: &FsPath) -> Result<WorkspaceSnapsho
     ensure!(
         p.extension()
             .and_then(|s| s.to_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case("apk")),
-        "expected an APK path"
+            .is_some_and(|s| s.eq_ignore_ascii_case("apk") || s.eq_ignore_ascii_case("dex")),
+        "请选择 APK 或标准 DEX 文件"
     );
+    let limit=if p.extension().is_some_and(|s|s.eq_ignore_ascii_case("dex")) {64*1024*1024} else {megumin_apk::MAX_APK_BYTES};
     let file = tokio::fs::File::open(p).await?;
     let meta = file.metadata().await?;
     ensure!(
-        meta.is_file() && meta.len() <= megumin_apk::MAX_APK_BYTES as u64,
-        "invalid or oversized APK"
+        meta.is_file() && meta.len() <= limit as u64,
+        "文件不完整或过大，DEX 上限 64 MiB，APK 上限 512 MiB"
     );
     use tokio::io::AsyncReadExt;
     let mut data = Vec::new();
-    file.take(megumin_apk::MAX_APK_BYTES as u64 + 1)
+    file.take(limit as u64 + 1)
         .read_to_end(&mut data)
         .await?;
     ensure!(
-        data.len() <= megumin_apk::MAX_APK_BYTES,
+        data.len() <= limit,
         "APK exceeds size limit"
     );
     k.load(
@@ -452,6 +453,7 @@ pub fn router(
         .route("/mcp", post(transport::rpc).get(transport::sse))
         .route("/mcp/sse", get(transport::sse))
         .route("/ws/screen/{device}",get(device_ui::display))
+        .route("/ws/touch/{device}",get(device_ui::touch))
         .route("/ws/terminal",get(device_ui::terminal))
         .route("/api/dynamic/scripts",get(device_ui::load_scripts).put(device_ui::save_script))
         .route("/api/dynamic/input",post(device_ui::input))

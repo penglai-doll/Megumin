@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useState } from 'react';
 import {
   CheckCircle2,
   Cpu,
@@ -37,6 +37,7 @@ type EnvInfo = {
   adb?: string | null;
   freeBytes?: number | null;
   acceleration?: string;
+  checks?: {id:string; status:string; detail:string}[];
 };
 type Component = {
   id: string;
@@ -56,24 +57,6 @@ type SetupStep = {
 function formatGiB(bytes?: number | null): string {
   if (!bytes || bytes <= 0) return '未知';
   return `${(bytes / 1073741824).toFixed(1)} GB 可用`;
-}
-
-function summarizeAccel(raw?: string): { ok: boolean; text: string } {
-  if (!raw) return { ok: false, text: '未检测' };
-  const lower = raw.toLowerCase();
-  if (
-    lower.includes('whpx') ||
-    lower.includes('hax') ||
-    lower.includes('aehd') ||
-    lower.includes('kvm') ||
-    lower.includes('hvf') ||
-    lower.includes('is installed and usable')
-  ) {
-    return { ok: true, text: '硬件虚拟化可用' };
-  }
-  if (lower.includes('unavailable')) return { ok: false, text: '未找到模拟器程序' };
-  const first = raw.split(/\r?\n/).find((l) => l.trim()) || raw;
-  return { ok: false, text: first.slice(0, 48) };
 }
 
 export function EmulatorPanel({
@@ -121,7 +104,7 @@ export function EmulatorPanel({
           call<{ components?: Component[]; sandboxDir?: string | null }>('sandbox_status').catch(
             () => ({ components: [], sandboxDir: null })
           ),
-          call<EnvInfo>('check_env').catch(() => null),
+          call<EnvInfo>('check_env', {target:'custom'}).catch(() => null),
         ]);
         setCatalog(c);
         setComponents(sb.components || []);
@@ -138,21 +121,11 @@ export function EmulatorPanel({
               ? 'Megumin-Lab'
               : c.profiles[0] || ''
         );
-        setDevice((prev) => {
-          const found =
-            c.devices.find((d) => d.id === prev) ||
-            c.devices.find((d) => d.id.startsWith('emulator-')) ||
-            c.devices[0];
-          return found?.id || '';
-        });
-        setEndpoint((prev) =>
-          prev && c.endpoints.some((e) => e.address === prev)
-            ? prev
-            : c.endpoints[0]?.address || ''
-        );
+        setDevice(prev => c.devices.some(d => d.id === prev) ? prev : '');
+        setEndpoint(prev => c.endpoints.some(e => e.address === prev) ? prev : '');
         setStatusMsg(
-          `已自动发现 ${c.profiles.length} 个 AVD 配置、${c.devices.length} 台在线设备${
-            c.bundled ? ' · 离线 Megumin-Lab 沙箱已就绪' : ''
+          `已发现 ${c.profiles.length} 个 AVD 配置、${c.devices.length} 台在线设备${
+            c.bundled ? ' · 已发现沙箱文件' : ''
           }`
         );
       } catch (e) {
@@ -164,11 +137,6 @@ export function EmulatorPanel({
     [call, client.isLive, onDetectedPaths, persist]
   );
 
-  useEffect(() => {
-    void detect(false);
-    // Auto-detect once when the runtime settings tab opens
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [client.isLive]);
 
   async function perform(fn: () => Promise<unknown>, refreshAfter = false) {
     setBusy(true);
@@ -205,9 +173,9 @@ export function EmulatorPanel({
       }>('setup_sandbox', { deviceId: device });
       setSetupSteps(res.steps || []);
       setStatusMsg(
-        res.ready
+        res.ready && res.steps?.length && res.steps.every(s => s.ok && !s.skipped)
           ? '沙箱环境已全部配齐（ADB Root + 系统级 CA + Frida Server 就绪）'
-          : '已完成沙箱环境自动配置，请查看下方分步状态'
+          : '部分项目未通过或未验证，请查看分步状态'
       );
       await detect(false);
     } catch (e) {
@@ -217,7 +185,8 @@ export function EmulatorPanel({
     }
   }
 
-  const accel = summarizeAccel(envInfo?.acceleration);
+  const check = envInfo?.checks?.find(c => c.id === 'acceleration');
+  const accel = {ok: check?.status === 'passed', text: check?.detail || envInfo?.acceleration || '未验证'};
 
   return (
     <section className="sandbox-panel sandbox-panel-top">
@@ -226,8 +195,8 @@ export function EmulatorPanel({
           <strong style={{ fontSize: 13 }}>运行环境实时状态</strong>
           <small style={{ display: 'block', color: 'var(--dim)', marginTop: 2 }}>
             {detecting
-              ? '正在自动探测本机沙箱、SDK、ADB 与运行中的设备…'
-              : statusMsg || '打开设置已自动探测运行环境，无需手动填写路径'}
+              ? '正在探测本机沙箱、SDK、ADB 与运行中的设备…'
+              : statusMsg || '点击“刷新检测”查找自选组件、AVD 和已连接设备'}
           </small>
         </div>
         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -258,7 +227,7 @@ export function EmulatorPanel({
             <HardDrive size={13} />
             <span>离线沙箱</span>
             <span className={`ui-badge ${catalog?.bundled ? 'ok' : 'warn'}`}>
-              {catalog?.bundled ? '已就绪' : '未发现'}
+              {catalog?.bundled ? '发现文件' : '未发现'}
             </span>
           </div>
           <code title={catalog?.sandboxDir || ''}>
@@ -320,7 +289,7 @@ export function EmulatorPanel({
               </option>
               {(catalog?.profiles || []).map((p) => (
                 <option key={p} value={p}>
-                  {p === 'Megumin-Lab' ? 'Megumin-Lab（内置沙箱 · 推荐）' : p}
+                  {p === 'Megumin-Lab' ? 'Megumin-Lab（高级配置）' : p}
                 </option>
               ))}
             </select>
@@ -330,7 +299,7 @@ export function EmulatorPanel({
               disabled={!client.isLive || busy || !profile}
               onClick={() =>
                 void perform(
-                  () => call('launch', { profile }).then(() => `已启动模拟器 ${profile}`),
+                  () => call('launch', { profile }).then(() => `已提交启动请求 · ${profile}`),
                   true
                 )
               }
@@ -359,7 +328,7 @@ export function EmulatorPanel({
             <select
               aria-label="已连接的设备"
               value={device}
-              onChange={(e) => setDevice(e.target.value)}
+              onChange={(e) => { setDevice(e.target.value); setSetupSteps([]); }}
             >
               <option value="">
                 {catalog?.devices.length ? '选择设备' : '暂无在线设备'}
@@ -391,6 +360,7 @@ export function EmulatorPanel({
                 value={endpoint}
                 onChange={(e) => setEndpoint(e.target.value)}
               >
+                <option value="">选择端口</option>
                 {catalog.endpoints.map((d) => (
                   <option value={d.address} key={d.address}>
                     {d.family} · {d.address}
@@ -502,15 +472,15 @@ export function EmulatorPanel({
               <CheckCircle2
                 size={13}
                 style={{
-                  color: s.ok ? 'var(--ok)' : s.skipped ? 'var(--dim)' : 'var(--warn)',
+                  color: s.ok && !s.skipped ? 'var(--ok)' : s.skipped ? 'var(--dim)' : 'var(--warn)',
                   flexShrink: 0,
                   marginTop: 2,
                 }}
               />
               <div style={{ minWidth: 0 }}>
                 <span style={{ fontWeight: 600 }}>{s.label}</span>{' '}
-                <span className={`ui-badge ${s.ok ? 'ok' : s.skipped ? '' : 'warn'}`}>
-                  {s.ok ? '已就绪' : s.skipped ? '跳过' : '未完成'}
+                <span className={`ui-badge ${s.ok && !s.skipped ? 'ok' : s.skipped ? '' : 'warn'}`}>
+                  {s.ok && !s.skipped ? '已就绪' : s.skipped ? '跳过' : '未完成'}
                 </span>
                 {s.detail && (
                   <small style={{ color: 'var(--dim)', display: 'block', marginTop: 2 }}>

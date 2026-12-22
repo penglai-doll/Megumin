@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+base64 = "0.22"
 rusqlite = { version = "0.37", features = ["bundled", "hooks", "limits"] }
 tempfile = "3"
 sha2.workspace = true

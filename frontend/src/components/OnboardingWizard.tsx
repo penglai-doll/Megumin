@@ -24,10 +24,10 @@ export function OnboardingWizard({ finished }: { finished: () => void }) {
   const { settings, saved, preview, save, client } = usePrefs();
   const [step, setStep] = useState(0);
   const [mode, setMode] = useState<string | null>(
-    saved.appearance.onboardingCompleted ? saved.appearance.experience : null
+    saved.appearance.experience
   );
   const [style, setStyle] = useState<boolean | null>(
-    saved.appearance.onboardingCompleted ? saved.appearance.chuunibyou : null
+    saved.appearance.chuunibyou
   );
   const [key, setKey] = useState('');
   const [error, setError] = useState('');
@@ -281,6 +281,9 @@ export function OnboardingWizard({ finished }: { finished: () => void }) {
         </div>
         {error && <p role="alert">{error}</p>}
         <footer>
+          {step === 0 && (
+            <button className="command primary" disabled={busy} onClick={() => void complete()}>直接进入工作台</button>
+          )}
           {step > 0 && (
             <button
               className="command"
@@ -304,11 +307,11 @@ export function OnboardingWizard({ finished }: { finished: () => void }) {
             </button>
           )}
           <button
-            className="command primary"
+            className={step === 0 ? "command" : "command primary"}
             disabled={busy || (step === 0 && (mode === null || style === null))}
             onClick={() => (step === 3 ? void complete() : setStep(step + 1))}
           >
-            {step === 3 ? '开始使用' : '下一步'}
+            {step === 0 ? '继续设置' : step === 3 ? '开始使用' : '下一步'}
             <ArrowRight size={15} />
           </button>
         </footer>

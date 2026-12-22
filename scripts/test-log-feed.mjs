@@ -1,0 +1,32 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { setImmediate as idle } from 'node:timers/promises';
+import { subscribeLog } from '../frontend/src/dynamic/logFeed.ts';
+
+globalThis.document = {hidden:false};
+test('two views share a session, paused views ignore late reads, sessions remain separate', async () => {
+  const client = {}, received = [];
+  let reads = 0, finish;
+  const read = () => { reads++; return new Promise(resolve => { finish = resolve; }); };
+  const stale = subscribeLog(client, 'a', read, () => assert.fail('strict mode replay'));
+  stale();
+  const first = subscribeLog(client, 'a', read, () => assert.fail('paused'));
+  const second = subscribeLog(client, 'a', read, result => received.push(result));
+  await idle();
+  assert.equal(reads, 1);
+  first();
+  finish([{message:'A'}]);
+  await idle();
+  const third = subscribeLog(client, 'a', read, result => received.push(result));
+  const other = subscribeLog(client, 'b', async () => {throw Error('B');}, result => received.push(result));
+  await idle();
+  assert.equal(reads, 1);
+  assert.deepEqual(received, [{rows:[{message:'A'}]}, {rows:[{message:'A'}]}, {error:'B'}]);
+  second(); third(); other();
+  const fresh = subscribeLog(client, 'a', read, () => assert.fail('late result'));
+  await idle();
+  assert.equal(reads, 2);
+  fresh();
+  finish([]);
+  await idle();
+});

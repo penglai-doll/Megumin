@@ -50,7 +50,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     if (!open) return;
     setQuery('');
     setSelectedIdx(0);
-    window.setTimeout(() => inputRef.current?.focus(), 20);
+    const timer = window.setTimeout(() => inputRef.current?.focus(), 20);
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -58,7 +58,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       }
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    return () => {clearTimeout(timer); window.removeEventListener('keydown', onKey);};
   }, [open, onClose]);
 
   const entries = useMemo<PaletteEntry[]>(() => {
@@ -173,7 +173,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-2xl bg-[color:var(--surface-high,#13101d)] border border-[#e63946]/35 rounded-xl shadow-[0_24px_80px_rgba(0,0,0,0.85)] overflow-hidden"
+        className="command-dialog w-full max-w-2xl bg-[color:var(--surface-high,#13101d)] border border-[#e63946]/35 rounded-xl shadow-[0_24px_80px_rgba(0,0,0,0.85)] overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center gap-3 px-4 py-3 border-b border-white/[0.08]">

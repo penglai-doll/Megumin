@@ -1,3 +1,4 @@
+import { useDraft } from '../dock/workspaceMemory';
 import { useEffect, useRef, useState } from 'react';
 import {
   ArrowDownToLine,
@@ -13,15 +14,7 @@ import {
 } from 'lucide-react';
 import { download, useObservation } from './controls';
 import { usePrefs } from '../settings';
-
-type Row = {
-  time: string;
-  pid: string;
-  tid: string;
-  level: string;
-  tag: string;
-  message: string;
-};
+import { subscribeLog, type LogRow as Row } from './logFeed';
 
 const levels = 'VDIWEF';
 const aliases: Record<string, string> = {
@@ -47,11 +40,11 @@ export function LogcatStudioPanel({
   const call = useObservation();
   const { client } = usePrefs();
   const [rows, setRows] = useState<Row[]>([]);
-  const [q, query] = useState('');
-  const [minLevel, setMinLevel] = useState<'V' | 'I' | 'W' | 'E'>('V');
+  const [q, query] = useDraft('LogcatStudioPanel.q', '');
+  const [minLevel, setMinLevel] = useDraft<'V' | 'I' | 'W' | 'E'>('LogcatStudioPanel.minLevel', 'V');
   const [live, watch] = useState(true);
-  const [wrap, wrapping] = useState(true);
-  const [follow, scroll] = useState(true);
+  const [wrap, wrapping] = useDraft('LogcatStudioPanel.wrap', true);
+  const [follow, scroll] = useDraft('LogcatStudioPanel.follow', true);
   const [marks, mark] = useState<Set<string>>(new Set());
   const [error, fail] = useState('');
   const end = useRef<HTMLDivElement>(null);
@@ -63,31 +56,16 @@ export function LogcatStudioPanel({
 
   useEffect(() => {
     if (!session || !live) return;
-    let active = true;
-    let t: ReturnType<typeof setTimeout>;
-    async function tick() {
-      try {
-        if (!document.hidden) {
-          const v = await call<Row[]>('sysmon.stream_logcat', {
-            sessionId: session,
-          });
-          if (active) {
-            setRows(v || []);
-            fail('');
-          }
+    return subscribeLog(client, session,
+      () => call<Row[]>('sysmon.stream_logcat', { sessionId: session }),
+      update => {
+        if ('error' in update) fail(update.error);
+        else {
+          setRows(update.rows || []);
+          fail('');
         }
-      } catch (e) {
-        if (active) fail(e instanceof Error ? e.message : String(e));
-      } finally {
-        if (active) t = setTimeout(tick, 2200);
-      }
-    }
-    void tick();
-    return () => {
-      active = false;
-      clearTimeout(t);
-    };
-  }, [session, live, call]);
+      });
+  }, [client, session, live, call]);
 
   const toks = q.trim().split(/\s+/).filter(Boolean);
   const minIdx = levels.indexOf(minLevel);

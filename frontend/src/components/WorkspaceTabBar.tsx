@@ -19,7 +19,7 @@ export function WorkspaceTabBar({
 }) {
   return (
     <div className="sample-bar" data-tauri-drag-region="false">
-      <div role="tablist" aria-label="已打开的 APK" className="sample-tabs">
+      <div role="tablist" aria-label="已打开的 APK 与 DEX" className="sample-tabs">
         {tabs.map((tab) => (
           <div
             className="sample-tab"
@@ -30,7 +30,7 @@ export function WorkspaceTabBar({
               role="tab"
               aria-selected={active === tab.id}
               disabled={disabled}
-              title={tab.fileName + ' · ' + tab.packageName}
+              title={tab.fileName + ' · ' + (tab.packageName||'仅静态阅读')}
               onClick={() => activate(tab.id)}
             >
               {tab.iconUrl ? (
@@ -54,7 +54,7 @@ export function WorkspaceTabBar({
         className="sample-add"
         disabled={disabled}
         aria-label="添加 APK"
-        title="添加 APK"
+        title="添加 APK 或标准 DEX"
         onClick={add}
       >
         <Plus size={16} />

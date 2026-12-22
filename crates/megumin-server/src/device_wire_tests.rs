@@ -12,8 +12,11 @@ async fn request(s: &mut TcpStream) -> String {
     String::from_utf8(bytes).unwrap()
 }
 async fn transport(listener: &TcpListener, service: &str) -> TcpStream {
+    device_transport(listener, "USB42", service).await
+}
+async fn device_transport(listener: &TcpListener, device: &str, service: &str) -> TcpStream {
     let (mut s, _) = listener.accept().await.unwrap();
-    assert_eq!(request(&mut s).await, "host:transport:USB42");
+    assert_eq!(request(&mut s).await, format!("host:transport:{device}"));
     s.write_all(b"OKAY").await.unwrap();
     assert_eq!(request(&mut s).await, service);
     s.write_all(b"OKAY").await.unwrap();
@@ -38,9 +41,77 @@ async fn route_with_kernel(listener: &TcpListener) -> (String, Arc<MeguminKernel
     let app = Router::new()
         .route("/ws/terminal", get(terminal))
         .route("/ws/screen/{device}", get(display))
+        .route("/ws/touch/{device}", get(touch))
         .with_state(state);
     tokio::spawn(async move { axum::serve(http, app).await.unwrap() });
     (format!("ws://{addr}"), kernel)
+}
+
+#[tokio::test]
+async fn screen_and_input_reject_a_missing_preset_before_contacting_adb() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = route(&listener).await;
+    for channel in ["touch", "screen"] {
+        for device in ["emulator-5580", "USB42"] {
+            let url = format!("{base}/ws/{channel}/{device}?instanceId=stale");
+            assert!(tokio_tungstenite::connect_async(url).await.is_err());
+        }
+    }
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(80), listener.accept()).await.is_err());
+}
+
+#[tokio::test]
+async fn motion_is_serial_and_cancels_held_touch_on_disconnect_or_revocation() {
+    const SERIAL: &str = "emulator-5554";
+    for revoke in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (base, kernel) = route_with_kernel(&listener).await;
+        let peer = tokio::spawn(async move {
+            device_transport(&listener, SERIAL, "shell:cmd input help")
+                .await
+                .write_all(b"    motionevent <DOWN|UP|MOVE|CANCEL> <x> <y>\n")
+                .await
+                .unwrap();
+            for event in ["DOWN 10 20", "MOVE 30 40", "UP 50 60", "DOWN 20 30", "CANCEL 20 30"] {
+                let service = format!("shell:cmd input motionevent {event}");
+                drop(device_transport(&listener, SERIAL, &service).await);
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (mut ws, _) = tokio_tungstenite::connect_async(format!("{base}/ws/touch/{SERIAL}"))
+                .await.unwrap();
+            assert_eq!(ws.next().await.unwrap().unwrap().to_text().unwrap(), "ready");
+            for (phase, x, y) in [("down", 10, 20), ("move", 30, 40), ("up", 50, 60), ("down", 20, 30)] {
+                let packet = json!({"phase":phase,"x":x,"y":y});
+                ws.send(ClientMessage::text(packet.to_string())).await.unwrap();
+                assert_eq!(ws.next().await.unwrap().unwrap().to_text().unwrap(), "ok");
+            }
+            if revoke {
+                kernel.set_mode(PermissionMode::SafeAudit);
+                kernel.set_mode(PermissionMode::Interactive);
+            } else {
+                ws.close(None).await.unwrap();
+            }
+            peer.await.unwrap();
+        }).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn motion_skips_external_and_safe_mode_and_declines_missing_cancel() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (base, kernel) = route_with_kernel(&listener).await;
+    let url = format!("{base}/ws/touch/emulator-5554");
+    assert!(tokio_tungstenite::connect_async(format!("{base}/ws/touch/USB42")).await.is_err());
+    kernel.set_mode(PermissionMode::SafeAudit);
+    assert!(tokio_tungstenite::connect_async(&url).await.is_err());
+    kernel.set_mode(PermissionMode::Interactive);
+    let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        device_transport(&listener, "emulator-5554", "shell:cmd input help")
+            .await.write_all(b"motionevent <DOWN|UP|MOVE> <x> <y>").await.unwrap();
+        assert_eq!(ws.next().await.unwrap().unwrap().to_text().unwrap(), "unsupported");
+    }).await.unwrap();
 }
 
 #[tokio::test]

@@ -1,3 +1,4 @@
+import { bundledDemo } from '../api/bundledDemo';
 import React, { useEffect, useRef, useState } from 'react';
 import { FileArchive, FolderOpen, Upload, X } from 'lucide-react';
 import { MeguminCrest } from './Icons';
@@ -6,6 +7,7 @@ interface ApkUploadModalProps {
   open: boolean;
   onClose: () => void;
   isLiveBackend: boolean;
+  onDemo?: (file: File) => Promise<void>;
   onUploadFile: (file: File) => Promise<void>;
   onOpenPath: (path: string) => Promise<void>;
 }
@@ -14,6 +16,7 @@ export const ApkUploadModal: React.FC<ApkUploadModalProps> = ({
   open,
   onClose,
   isLiveBackend,
+  onDemo,
   onUploadFile,
   onOpenPath,
 }) => {
@@ -38,13 +41,16 @@ export const ApkUploadModal: React.FC<ApkUploadModalProps> = ({
   if (!open) return null;
 
   const handleFile = async (file: File) => {
+    if (/\.dex$/i.test(file.name) && (file.size<112||file.size>64*1024*1024)) {
+      setError('独立 DEX 文件不完整或超过 64 MiB，请选择标准的未加密文件。');return;
+    }
     setError(null);
     setLoading(true);
     try {
       await onUploadFile(file);
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '加载 APK 失败');
+      setError(err instanceof Error ? err.message : '加载文件失败');
     } finally {
       setLoading(false);
     }
@@ -71,23 +77,23 @@ export const ApkUploadModal: React.FC<ApkUploadModalProps> = ({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-lg bg-[color:var(--surface-high,#13101d)] border border-[#e63946]/35 rounded-2xl shadow-[0_24px_90px_rgba(0,0,0,0.85)] overflow-hidden"
+        className="apk-dialog w-full max-w-lg bg-[color:var(--surface-high,#13101d)] border border-[#e63946]/35 rounded-2xl shadow-[0_24px_90px_rgba(0,0,0,0.85)] overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between px-5 py-4 border-b border-white/[0.08]">
           <div className="flex items-center gap-2.5">
             <MeguminCrest className="w-6 h-6" />
             <div>
-              <h3 className="text-sm font-display font-semibold text-white">载入目标 APK</h3>
+              <h3 className="text-sm font-display font-semibold text-white">打开 APK 或标准 DEX</h3>
               <p className="text-[11px] text-[#968ca9]">
                 {isLiveBackend
-                  ? '直连 Rust 引擎：纯内存解包 AXML / ARSC / 多 DEX / Native ELF'
-                  : '当前为前端预览模式 · 启动 Rust 后端后自动切换真机解析'}
+                  ? '由本地引擎解析，独立 DEX 不会安装或运行'
+                  : '示例模式仅演示切换样本，不会解析文件内容'}
               </p>
             </div>
           </div>
           <button
-            onClick={onClose}
+            aria-label="关闭载入窗口" onClick={onClose}
             className="p-1.5 rounded-lg text-[#968ca9] hover:text-white hover:bg-white/[0.06] cursor-pointer"
           >
             <X className="w-4 h-4" />
@@ -117,7 +123,7 @@ export const ApkUploadModal: React.FC<ApkUploadModalProps> = ({
             <input
               ref={fileInputRef}
               type="file"
-              accept=".apk,.xapk,.zip"
+              accept=".apk,.dex,.xapk,.zip"
               className="hidden"
               onChange={(e) => {
                 const file = e.target.files?.[0];
@@ -132,17 +138,26 @@ export const ApkUploadModal: React.FC<ApkUploadModalProps> = ({
               )}
             </div>
             <p className="text-sm font-medium text-white">
-              {loading ? '正在解封 APK 归档...' : '拖拽 .apk 文件到此处，或点击选择'}
+              {loading ? '正在读取并索引…' : '拖入 .apk 或 .dex 文件，或点击选择'}
             </p>
             <p className="text-xs text-[#877d9c] mt-1">
-              内置纯 Rust 引擎，无需配置 jadx / apktool / adb 外部目录
+              独立 DEX 仅供静态阅读，限 64 MiB 内的标准未加密文件。
             </p>
           </div>
 
+          {isLiveBackend && window.__TAURI_INTERNALS__ && onDemo && <div className="storage-line">
+            <button type="button" className="ui-btn" disabled={loading} onClick={async()=>{
+              setLoading(true);setError(null);
+              try { await onDemo(await bundledDemo()); onClose(); }
+              catch(e) { setError(String(e)); }
+              finally { setLoading(false); }
+            }}>打开离线示例</button>
+            <small>可选 · TouchLab 触控与笔记，打开时不安装</small>
+          </div>}
           <form onSubmit={handlePathSubmit} className="space-y-2">
             <label className="text-[11px] uppercase tracking-wider text-[#968ca9] font-medium flex items-center gap-1.5">
               <FolderOpen className="w-3.5 h-3.5 text-[#fcd34d]" />
-              或直接输入本机 APK 绝对路径
+              或直接输入本机 APK 或 DEX 绝对路径
             </label>
             <div className="flex gap-2">
               <input

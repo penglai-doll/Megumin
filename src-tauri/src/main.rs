@@ -6,6 +6,16 @@ type Startup = Option<Result<String, String>>;
 struct Engine(watch::Receiver<Startup>);
 struct Kernel(std::sync::Arc<std::sync::OnceLock<std::sync::Arc<megumin_server::MeguminKernel>>>);
 #[tauri::command]
+fn bundled_demo() -> Result<Vec<u8>, String> {
+    let err = || "请检查完整便携目录中的 TouchLab.apk".to_owned();
+    let path = std::env::current_exe().map_err(|_| err())?.parent().ok_or_else(err)?.join("TouchLab.apk");
+    let meta = path.symlink_metadata().map_err(|_| err())?;
+    if !meta.is_file() || meta.len() > 1024 * 1024 {
+        return Err(err());
+    }
+    std::fs::read(path).map_err(|_| err())
+}
+#[tauri::command]
 async fn get_engine_url(engine: tauri::State<'_, Engine>) -> Result<String, String> {
     let mut ready = engine.0.clone();
     let result = ready
@@ -144,6 +154,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_engine_url,
+            bundled_demo,
             pick_apk_file,
             pick_executable_file,
             open_external_url,

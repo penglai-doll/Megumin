@@ -10,33 +10,22 @@ async fn invoke(k: &MeguminKernel, c: &ToolContext, id: &str, args: Value) -> Re
 pub async fn collect(k: &MeguminKernel, c: &ToolContext) -> Value {
     let opts = &c.settings.analysis;
     let mut notes = vec![];
-    let mut devices = vec![];
-    match invoke(k, c, "dynamic.list_devices", json!({})).await {
-        Ok(v) => {
-            for d in v.as_array().into_iter().flatten() {
-                let id = d["id"].as_str().unwrap_or("");
-                if d["status"] == "online"
-                    && (id.starts_with("emulator-")
-                        || id.starts_with("127.0.0.1:")
-                        || id.starts_with("[::1]:"))
-                {
-                    devices.push(id.to_owned())
-                }
-            }
-        }
-        Err(e) => notes.push(e.to_string()),
-    }
     let skip = |msg: &str| json!({"status":"skipped","summary":msg,"notes":notes});
-    let device = match devices.as_slice() {
-        [] => return skip("未检测到在线模拟器，已跳过快速动态采样"),
-        [d] => d,
-        _ => return skip("检测到多个模拟器，请保留一个用于快速动态采样"),
-    };
     if k.mode() == PermissionMode::SafeAudit {
         return skip("当前权限为静态安全审计，已跳过设备操作");
     }
     let Ok(w) = c.workspace() else {
         return skip("缺少活动样本");
+    };
+    // A single online serial can still be a personal device or another application's AVD.
+    let status = match invoke(k, c, "emulator.sandbox_status", json!({"target":"preset"})).await {
+        Ok(status) => status,
+        Err(e) => return skip(&format!("无法确认专属沙箱归属，已跳过快速动态采样：{e}")),
+    };
+    let Some(device) = status["device"]["serial"].as_str()
+        .filter(|_| status["owned"] == true && status["device"]["booted"] == true)
+    else {
+        return skip("请先启动专属沙箱，已跳过快速动态采样");
     };
     let package = w.snapshot.read().summary.package_name.clone();
     let ws = w.snapshot.read().id.clone();

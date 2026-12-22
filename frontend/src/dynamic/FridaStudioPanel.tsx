@@ -1,3 +1,4 @@
+import { useDraft } from '../dock/workspaceMemory';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   Activity,
@@ -157,6 +158,7 @@ type RunScriptResponse = DynamicSessionInfo & {
 };
 
 export function FridaStudioPanel({
+  preset=false,
   probes,
   session,
   device,
@@ -167,6 +169,7 @@ export function FridaStudioPanel({
   onSessionUpdate,
   children,
 }: {
+  preset?:boolean;
   probes: ProbeTemplate[];
   session?: string;
   device?: string;
@@ -184,8 +187,8 @@ export function FridaStudioPanel({
     'probe.network',
     'probe.crypto',
   ]);
-  const [scriptName, setScriptName] = useState('default_audit');
-  const [code, setCode] = useState(DEFAULT_SCRIPT);
+  const [scriptName, setScriptName] = useDraft('FridaStudioPanel.scriptName', 'default_audit');
+  const [code, setCode] = useDraft('FridaStudioPanel.code', DEFAULT_SCRIPT);
   const [saved, setSaved] = useState<{ name: string; probes?: string[] }[]>([]);
   const [previewCode, setPreviewCode] = useState('');
   const [previewTitle, setPreviewTitle] = useState('');
@@ -206,7 +209,7 @@ export function FridaStudioPanel({
   } | null>(null);
   const [startingServer, setStartingServer] = useState(false);
 
-  const hasRealDevice = Boolean(device) && !device?.startsWith('sim-');
+  const hasRealDevice = !preset && Boolean(device) && !device?.startsWith('sim-');
 
   useEffect(() => {
     if (!showMore) return;
@@ -262,7 +265,7 @@ export function FridaStudioPanel({
   }, [draft]);
 
   async function startFridaServerNow() {
-    if (!device) return;
+    if (!device || preset) return;
     setStartingServer(true);
     setErrMsg('');
     setStatusInfo(null);
@@ -288,6 +291,7 @@ export function FridaStudioPanel({
   }
 
   async function runTelemetry() {
+    if(preset)return;
     setRunning(true);
     setErrMsg('');
     setStatusInfo(null);
@@ -362,7 +366,7 @@ export function FridaStudioPanel({
 
   return (
     <section className="d-panel probe-studio">
-      {/* Row 1: Primary Tabs + Run Button */}
+      {preset && <p className="ui-alert info">普通沙箱未随包提供 Frida。可查看或编辑草稿，运行不可用。</p>}
       <div className="d-bar">
         <div className="seg-tabs compact">
           {(
@@ -403,7 +407,7 @@ export function FridaStudioPanel({
           <button
             type="button"
             className="ui-btn sm success"
-            disabled={running || !device || !pkg}
+            disabled={preset || running || !device || !pkg}
             onClick={() => void runTelemetry()}
           >
             <Play size={12} />

@@ -14,6 +14,7 @@ interface SyntaxCodeViewProps {
   language: 'java' | 'smali' | 'xml' | 'json' | 'js' | 'c';
   highlightLine?: number | null;
   title?: string;
+  action?: React.ReactNode;
   maxHeightClass?: string;
   inlineFindings?: SecurityFinding[];
   onAskAiAboutFinding?: (finding: SecurityFinding) => void;
@@ -134,7 +135,7 @@ export const SyntaxCodeView: React.FC<SyntaxCodeViewProps> = ({
   code,
   language,
   highlightLine,
-  title,
+  title, action,
   maxHeightClass = 'h-full',
   spans,onSymbol,onLineMenu,onLine,pcLines,
   inlineFindings = [],
@@ -178,6 +179,7 @@ export const SyntaxCodeView: React.FC<SyntaxCodeViewProps> = ({
               {title}
             </span>
           </div>
+          {action}
           <button
             onClick={handleCopy}
             className="flex items-center gap-1 text-[11px] text-[#9b91b0] hover:text-[#f6d27a] px-2 py-0.5 rounded hover:bg-white/[0.05] transition-colors cursor-pointer shrink-0"

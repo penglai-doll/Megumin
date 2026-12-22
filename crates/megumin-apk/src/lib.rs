@@ -14,8 +14,12 @@ const ID: &str = "plugin.apk-core";
 pub const MAX_APK_BYTES: usize = 512 * 1024 * 1024;
 const MAX_ENTRY: u64 = 256 * 1024 * 1024;
 
+enum Source {
+    Apk(ZipArchive<Cursor<Arc<[u8]>>>),
+    Dex(Arc<[u8]>),
+}
 pub struct Archive {
-    zip: ZipArchive<Cursor<Arc<[u8]>>>,
+    source: Source,
     pub files: Vec<ApkFileNode>,
     pub resources: Option<ResTable>,
     warnings: Vec<String>,
@@ -23,6 +27,19 @@ pub struct Archive {
     schemes: Vec<String>,
 }
 impl Archive {
+    fn standalone(name: &str, bytes: Arc<[u8]>) -> Result<Self> {
+        ensure!(name.len() <= 255 && !name.contains(['/', '\\', ':']) && !name.chars().any(char::is_control), "请选择单个标准 DEX 文件");
+        ensure!((112..=64*1024*1024).contains(&bytes.len()),"独立 DEX 文件不完整或超过 64 MiB");
+        ensure!(matches!(&bytes[..8], b"dex\n035\0"|b"dex\n037\0"|b"dex\n038\0"|b"dex\n039\0"|b"dex\n040\0"|b"dex\n041\0"),
+             "无法识别标准 DEX。格式不受支持、已加密或已损坏，仅接收可直接读取的普通文件");
+        let len = bytes.len();
+        Ok(Self {
+            source: Source::Dex(bytes),
+            files: vec![ApkFileNode { path:name.into(), name:name.into(), kind:"dex".into(), size_bytes:len.try_into()?, compressed_bytes:len.try_into()? }],
+            resources:None, warnings:vec![], certificates:vec![], schemes:vec![],
+        })
+    }
+
     pub fn open(bytes: Arc<[u8]>) -> Result<Self> {
         ensure!(bytes.len() <= MAX_APK_BYTES, "APK exceeds 512 MiB");
         let mut zip = ZipArchive::new(Cursor::new(bytes.clone()))?;
@@ -67,7 +84,7 @@ impl Archive {
             });
         }
         let mut a = Self {
-            zip,
+            source: Source::Apk(zip),
             files,
             resources: None,
             warnings: vec![],
@@ -93,7 +110,13 @@ impl Archive {
         Ok(a)
     }
     pub fn read(&self, name: &str) -> Result<Vec<u8>> {
-        let mut z = self.zip.clone();
+        let mut z = match &self.source {
+            Source::Apk(z) => z.clone(),
+            Source::Dex(data) => {
+                ensure!(name == self.files[0].path, "该文件不含 APK 资源");
+                return Ok(data.to_vec());
+            }
+        };
         let f = z.by_name(name)?;
         let size = f.size();
         ensure!(size <= MAX_ENTRY, "entry {name} exceeds limit");
@@ -239,9 +262,14 @@ impl MeguminPlugin for ApkPlugin {
         let w = c.workspace()?;
         match id {
             "stage.unseal" => {
-                let a = Archive::open(w.bytes.clone())?;
+                let meta=w.snapshot.read();
+                let standalone=meta.standalone_dex();
+                let name=meta.file_name.clone();
+                drop(meta);
+                let a = if standalone { Archive::standalone(&name,w.bytes.clone())? } else { Archive::open(w.bytes.clone())? };
                 let n = a.files.len();
                 let mut snap = w.snapshot.write();
+                if standalone { snap.summary.app_name = name; }
                 snap.files = a.files.clone();
                 snap.summary.file_count = n;
                 snap.summary.signature_schemes = a.schemes.clone();
@@ -256,7 +284,7 @@ impl MeguminPlugin for ApkPlugin {
                 );
                 drop(snap);
                 w.put(a);
-                Ok(msg)
+                Ok(if standalone { "已读取独立标准 DEX".into() } else { msg })
             }
             "stage.manifest" => {
                 let a = w.get::<Archive>()?;

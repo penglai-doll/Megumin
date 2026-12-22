@@ -55,6 +55,39 @@ fn video_size(device: (u32, u32), max_size: u32) -> Option<(u32, u32)> {
     Some((align(w), align(h)))
 }
 
+/// Preserve the final still and stop re-sending it while the display is idle.
+/// Keep at most one small compressed frame per viewer, never a raw framebuffer.
+#[derive(Default)]
+struct StillCache {
+    previous: Vec<u8>,
+    same: u8,
+}
+
+impl StillCache {
+    fn changed(&mut self, frame: &[u8], geometry_changed: bool) -> bool {
+        if !geometry_changed && self.previous == frame {
+            self.same = self.same.saturating_add(1);
+            return false;
+        }
+        self.same = 0;
+        self.previous.clear();
+        if frame.len() <= 2 << 20 {
+            self.previous.extend_from_slice(frame);
+        }
+        true
+    }
+
+    fn interval(&self, mode: &str) -> Duration {
+        let ms = match (mode, self.same >= 4) {
+            ("mjpeg", false) => 60,
+            ("mjpeg", true) => 160,
+            (_, false) => 160,
+            (_, true) => 300,
+        };
+        Duration::from_millis(ms)
+    }
+}
+
 pub async fn stream(
     adb: &AdbClient,
     id: &str,
@@ -82,6 +115,7 @@ async fn produce(
         _ => bail!("未知投屏模式"),
     };
     let mut dimensions = None;
+    let mut cache = StillCache::default();
     let mut native_size_only = settings.max_size == 0;
     while !tx.is_closed() {
         let frame_start = Instant::now();
@@ -134,7 +168,8 @@ async fn produce(
             ensure!(width > 0 && height > 0, "无效 PNG 尺寸");
             (width, height, width, height, tagged(4, &bytes))
         };
-        if dimensions != Some((w, h, dw, dh)) {
+        let geometry_changed = dimensions != Some((w, h, dw, dh));
+        if geometry_changed {
             tx.send(Packet::Meta {
                 mode,
                 width: w,
@@ -146,15 +181,12 @@ async fn produce(
             .map_err(|_| anyhow!("连接结束"))?;
             dimensions = Some((w, h, dw, dh));
         }
-        tx.send(Packet::Frame(frame))
-            .await
-            .map_err(|_| anyhow!("连接结束"))?;
-        // Pace screencap loops so SurfaceFlinger & touch input stay responsive.
-        let min_interval = if mode == "mjpeg" {
-            Duration::from_millis(85)
-        } else {
-            Duration::from_millis(160)
-        };
+        if cache.changed(&frame, geometry_changed) {
+            tx.send(Packet::Frame(frame))
+                .await
+                .map_err(|_| anyhow!("连接结束"))?;
+        }
+        let min_interval = cache.interval(mode);
         if let Some(remaining) = min_interval.checked_sub(frame_start.elapsed()) {
             tokio::time::sleep(remaining).await;
         }
@@ -207,10 +239,11 @@ fn jpeg(raw: &[u8], max_size: u32) -> Result<(u32, u32, u32, u32, Vec<u8>)> {
     let (width, height) = (width as usize, height as usize);
     let pixels = &raw[header..];
     let mut rgb = Vec::with_capacity(width * height * 3);
+    let columns: Vec<_> = (0..width).map(|x| x * w / width * bpp).collect();
     for y in 0..height {
-        let row = (y * h / height) * w;
-        for x in 0..width {
-            let i = (row + x * w / width) * bpp;
+        let row = (y * h / height) * w * bpp;
+        for &column in &columns {
+            let i = row + column;
             match format {
                 4 => {
                     let n = u16::from_le_bytes([pixels[i], pixels[i + 1]]);
@@ -267,15 +300,20 @@ impl AccessUnits {
             self.idr = false;
         }
     }
+    fn starts_picture(data: &[u8]) -> bool {
+        match data.first().map(|b| b & 31) {
+            Some(6..=9) => true,
+            Some(1 | 5) => data.get(1).is_some_and(|b| b & 128 != 0),
+            _ => false,
+        }
+    }
     fn nal(&mut self, data: &[u8], out: &mut Vec<Vec<u8>>) -> Result<()> {
         let Some(&header) = data.first() else {
             return Ok(());
         };
         ensure!(header & 128 == 0, "无效 AVC 单元");
         let kind = header & 31;
-        if matches!(kind, 6..=9)
-            || matches!(kind, 1 | 5) && data.get(1).is_some_and(|b| b & 128 != 0)
-        {
+        if Self::starts_picture(data) {
             self.flush(out);
         }
         let dest = match kind {
@@ -325,6 +363,11 @@ impl AccessUnits {
             self.scan -= start;
         }
         ensure!(self.pending.len() <= 8 << 20, "AVC 单元过大");
+        // A new picture header ends the previous one. Do not wait for the entire next
+        // NAL (potentially a full frame interval) before sending the completed picture.
+        if self.has_slice && Self::starts_picture(&self.pending) {
+            self.flush(&mut out);
+        }
         if end {
             let last = std::mem::take(&mut self.pending);
             self.scan = 0;
@@ -547,6 +590,21 @@ async fn recording(
 mod tests {
     use super::*;
     #[test]
+    fn repeated_stills_back_off_until_content_or_geometry_changes() {
+        let mut cache = StillCache::default();
+        assert!(cache.changed(&[3, 42], true));
+        let active = cache.interval("mjpeg");
+        for _ in 0..5 {
+            assert!(!cache.changed(&[3, 42], false));
+        }
+        assert!(cache.interval("mjpeg") > active);
+        assert!(cache.changed(&[3, 42], true));
+        assert_eq!(cache.interval("mjpeg"), active);
+        assert!(cache.changed(&[3, 43], false));
+        assert!(cache.changed(&vec![4; (2 << 20) + 1], false));
+        assert!(cache.previous.is_empty());
+    }
+    #[test]
     fn split_start_codes_and_multislice_access_units() {
         let mut parser = AccessUnits::default();
         let bytes = [
@@ -575,18 +633,13 @@ mod tests {
         let initial = [
             0, 0, 0, 1, 0x67, 42, 0, 0, 1, 0x68, 9, 0, 0, 1, 0x65, 128, 0, 0, 1, 0x41, 128,
         ];
-        // Without a trailing start code, both the IDR (in picture) and trailing P-frame (in pending)
-        // wait for idle flush.
-        assert!(parser.feed(&initial, false).unwrap().is_empty());
+        // As soon as the first slice of the next picture is known, emit the previous IDR.
+        assert!(parser.feed(&initial[..initial.len() - 1], false).unwrap().is_empty());
+        let first = parser.feed(&[128], false).unwrap();
+        assert_eq!(first, vec![vec![1, 0, 0, 0, 1, 0x67, 42, 0, 0, 0, 1, 0x68, 9, 0, 0, 0, 1, 0x65, 128]]);
         assert!(parser.has_pending_frame());
         let flushed = parser.flush_idle().unwrap();
-        assert_eq!(
-            flushed,
-            vec![
-                vec![1, 0, 0, 0, 1, 0x67, 42, 0, 0, 0, 1, 0x68, 9, 0, 0, 0, 1, 0x65, 128],
-                vec![2, 0, 0, 0, 1, 0x41, 128],
-            ]
-        );
+        assert_eq!(flushed, vec![vec![2, 0, 0, 0, 1, 0x41, 128]]);
         assert!(!parser.has_pending_frame());
         // Next delta frame arrives seamlessly with SPS/PPS sync intact
         let next = parser.feed(&[0, 0, 1, 0x41, 129], false).unwrap();

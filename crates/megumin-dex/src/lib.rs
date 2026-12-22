@@ -184,6 +184,18 @@ fn jni_escape(name:&str)->String {
     out
 }
 fn build(w: &WorkspaceState) -> Result<String> {
+    if w.snapshot.read().standalone_dex() && !w.bytes.starts_with(b"dex\n041\0") {
+        let bytes=&w.bytes;
+        ensure!(bytes.len()>=112, "独立 DEX 文件头不完整");
+        let word=|offset:usize| u32::from_le_bytes(bytes[offset..offset+4].try_into().unwrap());
+        ensure!(word(32) as usize==bytes.len() && word(36)==112 && word(40)==0x12345678 &&
+                word(8)==adler2::adler32_slice(&bytes[12..]), "标准 DEX 长度、字节序或校验不符。请提供完整、可直接阅读的文件");
+        for (base, width) in [(56,4u64),(64,4),(72,12),(80,8),(88,8),(96,32),(104,1)] {
+            let n=word(base) as u64;
+            let offset=word(base+4) as u64;
+            ensure!(n==0 || (offset>=112 && offset+n*width<=bytes.len() as u64),"标准 DEX 数据区越界，已停止读取");
+        }
+    }
     let a = w.get::<Archive>()?;
     let mut units = vec![];
     let mut classes = BTreeMap::new();
@@ -204,7 +216,7 @@ fn build(w: &WorkspaceState) -> Result<String> {
                         Ok((
                             file,
                             container::parse(archive.read(&file.path)?)
-                                .with_context(|| file.path.clone())?,
+                                .with_context(|| format!("无法读取 {} 为标准 DEX，可能已损坏、加密或版本不支持。未尝试解保护", file.path))?,
                         ))
                     })
                 })
@@ -218,7 +230,7 @@ fn build(w: &WorkspaceState) -> Result<String> {
             for (bytes, dex) in logical {
                 ensure!(
                     dex.parse_errors.is_empty(),
-                    "{} contains {} unparsed DEX sections",
+                    "{} 中有 {} 个不支持或损坏的 DEX 区段",
                     file.path,
                     dex.parse_errors.len()
                 );

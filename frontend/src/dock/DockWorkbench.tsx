@@ -1,3 +1,4 @@
+import { PanelInstance } from './workspaceMemory';
 import {
   createContext,
   useContext,
@@ -15,7 +16,8 @@ import {
   type SerializedDockview,
   type AddPanelPositionOptions,
 } from 'dockview';
-import { AppWindow, LayoutGrid, Plus, RotateCcw } from 'lucide-react';
+import { LayoutGrid, Plus } from 'lucide-react';
+import { ToolPicker, type Arrangement } from './ToolPicker';
 import 'dockview/dist/styles/dockview.css';
 import {
   panels,
@@ -47,7 +49,7 @@ function Panel({ params, api }: IDockviewPanelProps<PanelSpec>) {
   }
   return (
     <div className="dock-content" data-panel={params.kind}>
-      {render(params, changeTarget)}
+      <PanelInstance.Provider value={api.id}>{render(params, changeTarget)}</PanelInstance.Provider>
     </div>
   );
 }
@@ -70,41 +72,19 @@ interface Props {
 }
 export function DockWorkbench(props: Props) {
   const { settings, client } = usePrefs();
+  const viewport = useRef<HTMLDivElement>(null);
   const api = useRef<DockviewApi | null>(null),
     latest = useRef(props);
   latest.current = props;
-  const [menu, setMenu] = useState(false),
+  const [menu, setMenu] = useState<'tools' | 'layout' | null>(null),
     [notice, setNotice] = useState('');
-  const menuWrapRef = useRef<HTMLDivElement>(null);
+
   const cleanup = useRef<(() => void) | null>(null),
     toast = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const saveLayout = useRef<() => void>(() => {});
   const storageKey = 'dock/' + props.area + '/' + (props.hash || 'empty');
 
-  // Close the "+ 添加窗口" dropdown whenever focus leaves, user clicks outside, or presses Escape
-  useEffect(() => {
-    if (!menu) return;
-    const onPointerDown = (e: PointerEvent) => {
-      if (menuWrapRef.current && !menuWrapRef.current.contains(e.target as Node)) {
-        setMenu(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        setMenu(false);
-      }
-    };
-    const onBlur = () => setMenu(false);
-    document.addEventListener('pointerdown', onPointerDown, true);
-    window.addEventListener('keydown', onKeyDown, true);
-    window.addEventListener('blur', onBlur);
-    return () => {
-      document.removeEventListener('pointerdown', onPointerDown, true);
-      window.removeEventListener('keydown', onKeyDown, true);
-      window.removeEventListener('blur', onBlur);
-    };
-  }, [menu]);
+  const arranging = useRef(false);
   function message(s: string) {
     setNotice(s);
     clearTimeout(toast.current);
@@ -124,13 +104,14 @@ export function DockWorkbench(props: Props) {
         (!multi || (reuse && p.params.target === spec.target))
     );
     if (existing) {
+      if (dv.activePanel?.api.isMaximized() && dv.activePanel.group !== existing.group) dv.exitMaximizedGroup();
       existing.api.setActive();
       if (!multi && !reuse) message(title + '为单例窗口，已聚焦');
       return existing;
     }
     const name = panelTitle(spec);
     let targetPos = position;
-    if (!targetPos && props.area === 'dynamic' && spec.kind !== 'screen') {
+    if (!targetPos && props.area === 'dynamic' && dv.groups.length > 1 && spec.kind !== 'screen') {
       const rightPanel = dv.panels.find((p) => p.params?.kind !== 'screen');
       if (rightPanel) {
         targetPos = { referencePanel: rightPanel, direction: 'within' };
@@ -141,6 +122,7 @@ export function DockWorkbench(props: Props) {
         }
       }
     }
+    if (dv.activePanel?.api.isMaximized() && targetPos) dv.exitMaximizedGroup();
     return dv.addPanel({
       component: 'content',
       id: multi ? spec.kind + '-' + crypto.randomUUID() : spec.kind,
@@ -150,25 +132,69 @@ export function DockWorkbench(props: Props) {
       position: targetPos,
     });
   }
-  function preset(grid: boolean) {
+  function arrange(mode: Arrangement) {
     const dv = api.current;
-    if (!dv) return;
-    dv.clear();
-    const specs = grid ? latest.current.quad : latest.current.initial;
-    const first = add(specs[0]);
-    if (!first) return;
-    const right =
-      specs[1] && add(specs[1], { referencePanel: first, direction: 'right' });
-    if (grid && specs[2])
-      add(specs[2], { referencePanel: first, direction: 'below' });
-    if (grid && specs[3] && right)
-      add(specs[3], { referencePanel: right, direction: 'below' });
-    if (!grid && props.area === 'dynamic' && right) {
-      first.api.setSize({ width: Math.round(dv.width * 0.32) });
-      right.api.setActive();
+    if (!dv || arranging.current) return;
+    const active = dv.activePanel;
+    if (mode === 'focus') {
+      if (active?.api.isMaximized()) active.api.exitMaximized();
+      else active?.api.maximize();
       return;
     }
-    first.api.setActive();
+    dv.exitMaximizedGroup();
+    if (mode === 'float') {
+      if (active) dv.addFloatingGroup(active);
+      return;
+    }
+    // Keep the original React roots, including extra instances and unsaved buffers.
+    arranging.current = true;
+    try {
+      const { initial, quad, area } = latest.current;
+      const specs = mode === 'grid' ? quad : mode === 'default' ? initial : [];
+      const placed = specs.map(spec => {
+        const match = dv.panels.find(p => p.params?.kind === spec.kind &&
+          (!spec.target || p.params.target === spec.target));
+        return match ?? add(spec, undefined, true)!;
+      });
+      if (mode === 'single' || mode === 'dual') {
+        const first = active ?? dv.panels[0] ?? add(initial[0]);
+        if (first) placed.push(first);
+        if (mode === 'dual') {
+          if (dv.panels.length < 2) {
+            const other = [...initial, ...quad].find(spec => spec.kind !== first?.params?.kind);
+            if (other) add(other);
+          }
+          const second = dv.panels.find(p => p !== first && p.group !== first?.group) ??
+            dv.panels.find(p => p !== first);
+          if (second) placed.push(second);
+          if (placed[1]?.params?.kind === 'screen') placed.reverse();
+        }
+      }
+      const [first, right, lower, last] = placed;
+      if (!first) return;
+      const base = dv.groups.find(g => g.api.location.type === 'grid') ?? dv.addGroup();
+      for (const panel of [...dv.panels]) {
+        if (panel.group !== base) panel.api.moveTo({ group: base, skipSetActive: true });
+      }
+      const split = (panel: typeof first, ref: typeof first, position: 'right' | 'bottom') =>
+        panel.api.moveTo({ group: ref.group, position, skipSetActive: true });
+      if (right) split(right, first, 'right');
+      if (lower) split(lower, first, 'bottom');
+      if (last && right) split(last, right, 'bottom');
+      if (area === 'dynamic' && first.params?.kind === 'screen' && right) {
+        for (const panel of [...first.group.panels]) {
+          if (panel !== first) panel.api.moveTo({ group: right.group, skipSetActive: true });
+        }
+        if (!lower) first.api.setSize({ width: Math.round(dv.width * 0.30) });
+      }
+      for (const panel of placed) panel.api.setActive();
+      const preferred = mode === 'default' && area === 'dynamic' ? right : first;
+      (mode === 'dual' && active ? active : preferred ?? first).api.setActive();
+    } finally {
+      arranging.current = false;
+      saveLayout.current();
+    }
+    if (dv.activePanel?.params) latest.current.focus?.(dv.activePanel.params as PanelSpec);
   }
   function ready({ api: dv }: DockviewReadyEvent) {
     cleanup.current?.();
@@ -186,18 +212,24 @@ export function DockWorkbench(props: Props) {
       }
     }
     try {
-      if (saved) dv.fromJSON(saved);
-      if (!dv.panels.length) preset(false);
+      if (saved) {
+        dv.fromJSON(saved);
+        for (const panel of dv.panels) panel.api.setRenderer('always');
+      }
+      if (!dv.panels.length) {
+        arrange('default');
+        if (dv.width && dv.width < 840 && props.area === 'dynamic') arrange('single');
+      }
     } catch {
-      preset(false);
+      arrange('default');
     }
     const handle = {
       open: (kind: PanelKind, target?: string, reuse = false) => {
-        setMenu(false);
+        setMenu(null);
         add({ kind, target }, undefined, reuse);
       },
-      reset: () => preset(false),
-      quad: () => preset(true),
+      reset: () => arrange('default'),
+      quad: () => arrange('grid'),
     };
     props.handle.current = handle;
     let timer: ReturnType<typeof setTimeout> | undefined,
@@ -237,11 +269,18 @@ export function DockWorkbench(props: Props) {
       clearTimeout(timer);
       timer = setTimeout(persist, 220);
     };
+    // A status banner or wrapping toolbar can shrink the host without a window resize.
+    const observer = new ResizeObserver(([entry]) => {
+      const {clientWidth:w,clientHeight:h}=entry.target;
+      if (w && h && (w!==dv.width || h!==dv.height)) dv.layout(w,h);
+    });
+    if(viewport.current) observer.observe(viewport.current);
     const layout = dv.onDidLayoutChange(saveLayout.current);
     const active = dv.onDidActivePanelChange((panel) => {
-      if (panel?.params) latest.current.focus?.(panel.params as PanelSpec);
+      if (!arranging.current && panel?.params) latest.current.focus?.(panel.params as PanelSpec);
     });
     cleanup.current = () => {
+      observer.disconnect();
       layout.dispose();
       active.dispose();
       persist();
@@ -267,72 +306,17 @@ export function DockWorkbench(props: Props) {
             className="dock-toolbar-group"
             style={props.leftActions ? { marginLeft: 'auto' } : undefined}
           >
-            <div className="dock-menu-anchor" ref={menuWrapRef}>
-              <button
-                type="button"
-                className="command"
-                aria-haspopup="menu"
-                aria-expanded={menu}
-                onClick={() => setMenu((v) => !v)}
-              >
-                <Plus size={14} />
-                添加窗口
-              </button>
-              {menu && (
-                <div
-                  role="menu"
-                  className={`dock-menu ${props.leftActions ? 'align-right' : ''}`}
-                >
-                  {props.choices.map((k) => (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      key={k}
-                      onClick={() =>
-                        props.handle.current?.open(k, latest.current.target?.(k))
-                      }
-                    >
-                      {panels[k][0]}
-                      <small>{panels[k][1] ? '可多开' : '单例'}</small>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
             {props.actions}
-            <button
-              type="button"
-              className="command"
-              title="将当前窗口悬浮"
-              aria-label="悬浮窗口"
-              onClick={() => {
-                const a = api.current;
-                if (a?.activePanel) a.addFloatingGroup(a.activePanel);
-              }}
-            >
-              <AppWindow size={14} />
-            </button>
-            <button
-              type="button"
-              className="command"
-              title="四宫格"
-              aria-label="四宫格"
-              onClick={() => preset(true)}
-            >
-              <LayoutGrid size={14} />
-            </button>
-            <button
-              type="button"
-              className="command"
-              title="恢复默认布局"
-              aria-label="恢复默认布局"
-              onClick={() => preset(false)}
-            >
-              <RotateCcw size={14} />
-            </button>
+            <button type="button" className="command add-tool" aria-haspopup="dialog"
+              onClick={() => setMenu('tools')}><Plus size={15}/>添加工具</button>
+            <button type="button" className="command" aria-haspopup="dialog"
+              onClick={() => setMenu('layout')}><LayoutGrid size={14}/>布局</button>
           </div>
         </div>
       )}
+      {menu && <ToolPicker layout={menu === 'layout'} choices={props.choices}
+        choose={kind => props.handle.current?.open(kind, latest.current.target?.(kind))}
+        close={() => setMenu(null)} arrange={arrange} />}
       <Content.Provider
         value={(spec, changeTarget) =>
           props.renderPanel(spec, (target) => {
@@ -341,11 +325,13 @@ export function DockWorkbench(props: Props) {
           })
         }
       >
-        <DockviewReact
-          className="dockview-theme-abyss megumin-dock"
-          components={components}
-          onReady={ready}
-        />
+        <div className="dock-viewport" ref={viewport}>
+          <DockviewReact
+            className="dockview-theme-abyss megumin-dock"
+            components={components}
+            onReady={ready}
+          />
+        </div>
       </Content.Provider>
       {notice && (
         <div className="dock-toast" role="status" onClick={() => setNotice('')}>

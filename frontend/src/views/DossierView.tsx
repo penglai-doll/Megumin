@@ -1,3 +1,4 @@
+import { useContextMenu } from '../components/ContextMenu';
 import { exportArtifact } from '../api/exportArtifact';
 import { useEffect, useMemo, useState } from 'react';
 import {
@@ -37,6 +38,8 @@ type Profile = {
   skippedFiles: string[];
   indicatorLimitReached: boolean;
   v4: string;
+  dexInventory?:{path:string;bytes:number;indexed:number}[];
+  protection?: { assessment:'none'|'unknown'|'hint'; signals:string[] };
 };
 
 const PERM_GROUPS: {
@@ -114,7 +117,13 @@ export function DossierView({
   jump: (c: string, line?: number) => void;
 }) {
   const { client } = usePrefs();
+  const ctx=useContextMenu();
+  const raw=/\.dex$/i.test(w.fileName);
+  const [dexFilter,filterDex]=useState('');
   const [profile, setProfile] = useState<Profile | null>(null);
+  const entries=profile?.dexInventory??w.files.filter(f=>f.kind==='dex').map(f=>({path:f.path,bytes:f.sizeBytes,indexed:w.classes.filter(c=>c.dexFile===f.path).length}));
+  const verdict=profile?.protection?.assessment??(w.summary.packerHint?'hint':entries.length&&entries.every(v=>v.indexed)?'none':'unknown');
+  const assessment={hint:'有加壳迹象',unknown:'无法判断',none:'未见明确加壳迹象'}[verdict];
   const [error, setError] = useState('');
   const [query, setQuery] = useState('');
   const [iocTab, setIocTab] = useState<IocTab>('effective');
@@ -301,7 +310,12 @@ export function DossierView({
   return (
     <div className="dossier">
       <div className="dossier-inner">
-        {/* Executive App Identity Hero */}
+        {raw ? <section className="ui-card dex-inventory">
+          <h2>{w.fileName}</h2>
+          <p>独立 DEX · 仅静态阅读 · {formatSize(w.fileSizeBytes)} · {w.classes.length} 个类 · {s.methodCount} 个方法</p>
+          <p>没有 APK 清单、签名和安装目标。右键下方文件，或筛选类名后发送到静态分析。</p>
+          <small>SHA-256 · {w.sha256}</small>
+        </section> : (
         <section className="dossier-hero">
           <div className="dossier-hero-id">
             <div className="dossier-icon">
@@ -354,7 +368,7 @@ export function DossierView({
               <small>对外组件</small>
             </div>
           </div>
-        </section>
+        </section>)}
 
         {error && (
           <div className="ui-alert" role="alert">
@@ -362,7 +376,23 @@ export function DossierView({
           </div>
         )}
 
-        {/* 2-Column Identity & Signature Matrix */}
+        <section className="ui-card dex-inventory">
+          <div className="ui-card-head"><strong>加壳迹象与 DEX 浏览</strong><span className="ui-badge">{raw?"独立文件 · 无法判断 APK 是否加壳":assessment}</span></div>
+          {!raw&&<p>{profile?.protection?.signals.length?'命中库名 · '+profile.protection.signals.join('、'):s.packerHint||'仅检查三类已知库名和标准 DEX 索引。'} 单一标记不能证明加壳或恶意，也无法排除其他保护。</p>}
+          {!!entries.length&&<input className="ui-input" aria-label="在 DEX 中找类" placeholder="按类名筛选，再发送到静态分析" value={dexFilter} onChange={e=>filterDex(e.target.value)}/>}
+          {entries.map(entry=>{
+            const hits=w.classes.filter(c=>c.dexFile===entry.path&&(dexFilter.includes('.')?c.className:c.className.split('.').pop()||'').toLowerCase().includes(dexFilter.trim().toLowerCase()));
+            const target=hits.find(c=>c.className.split('.').pop()?.toLowerCase()===dexFilter.trim().toLowerCase()) || hits.find(c=>!c.className.includes('$')) || hits[0];
+            const send=()=>{if(target)jump(target.className)};
+            return <div key={entry.path} className="dex-entry" onContextMenu={e=>ctx.open(e,[{id:'open-dex',label:'发送到静态分析',disabled:!target,onSelect:send}],entry.path)}>
+              <b>{entry.path}</b><span>{formatSize(entry.bytes)} · 已索引 {entry.indexed} 类</span>
+              <button type="button" className="command" disabled={!target} onClick={send}>发送到静态分析</button>
+              <small>{!entry.indexed?'没有可读类，条目可能为空、受保护或不受支持。':!target?'此 DEX 没有匹配的类':hits.length+' 个匹配 · 打开 '+target.className}</small>
+            </div>
+          })}
+          {!entries.length&&<p>未发现可浏览的标准 DEX 条目。仅支持 APK 内现有的可读 DEX。</p>}
+        </section>
+        {!raw&&<>
         <div className="dossier-grid">
           <section className="ui-card">
             <div className="ui-card-head">
@@ -420,7 +450,7 @@ export function DossierView({
                     <span className="ui-badge warn">{s.packerHint}</span>
                   ) : (
                     <span className="ui-badge ok">
-                      <ShieldCheck size={11} /> 未检出常见加壳
+                      <ShieldCheck size={11} /> {assessment}
                     </span>
                   )}
                 </dd>
@@ -799,6 +829,7 @@ export function DossierView({
             </div>
           )}
         </section>
+        </>}
       </div>
     </div>
   );

@@ -24,7 +24,7 @@ pub fn manifest(base: &Path) -> Result<Manifest> {
     );
     Ok(m)
 }
-fn confined(base: &Path, name: &str) -> Result<PathBuf> {
+pub(super) fn confined(base: &Path, name: &str) -> Result<PathBuf> {
     let rel = Path::new(name);
     ensure!(
         !name.contains(['\\', ':']) && rel.components().all(|p| matches!(p, Component::Normal(_))),
@@ -67,7 +67,7 @@ pub fn verified_file(base: &Path, name: &str) -> Result<PathBuf> {
         .files
         .iter()
         .find(|e| e.path == name)
-        .context("missing inventory entry")?;
+        .with_context(|| format!("此发行包未登记所需文件 {name}，操作已取消"))?;
     check(base, e)?;
     confined(base, name)
 }
@@ -234,4 +234,90 @@ mod tests {
         assert!(confined(d.path(), "../fixture").is_err());
         assert!(confined(d.path(), "/dev/null").is_err());
     }
+}
+
+/// Describe packaging only. No device calls or automatic provisioning.
+pub(super) fn optional_inventory(base: Option<&Path>) -> Vec<Value> {
+    let inventory = base.map(manifest);
+    [
+        (
+            "frida",
+            "Frida",
+            "modules/frida-server-17.9.5-android-x86_64",
+        ),
+        ("magisk", "Magisk", "modules/Magisk-v31.1.apk"),
+        (
+            "lsposed",
+            "LSPosed",
+            "modules/LSPosed-v1.9.2-7024-zygisk-release.zip",
+        ),
+    ]
+    .into_iter()
+    .map(|(id, label, path)| {
+        let state = match (&inventory, base) {
+            (Some(Ok(m)), Some(dir)) => match m.files.iter().find(|f| f.path == path) {
+                None if m.components.iter().any(|item| item["id"] == id) => "incompatible",
+                None => "absent",
+                Some(_) if !dir.join(path).is_file() => "missing",
+                Some(item) if check(dir, item).is_err() => "corrupt",
+                Some(_) => "unverified",
+            },
+            (Some(Err(_)), _) => "invalid",
+            _ => "unavailable",
+        };
+        json!({"id":id,"label":label,"state":state})
+    })
+    .collect()
+}
+
+#[test]
+fn diagnostics_distinguish_omitted_incompatible_missing_and_corrupt() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let path = d.path();
+    let entry = "modules/Magisk-v31.1.apk";
+    let info = |p: &Path| optional_inventory(Some(p));
+    assert_eq!(info(path)[0]["state"], "invalid");
+    fs::write(path.join("sandbox-manifest.json"),json!({"schemaVersion":1,"components":[{"id":"lsposed"}],"files":[{"path":entry,"bytes":0,"sha256":format!("{:x}",Sha256::digest([]))}]}).to_string())?;
+    let items = info(path);
+    assert_eq!(items[0]["state"], "absent");
+    assert_eq!(items[1]["state"], "missing");
+    assert_eq!(items[2]["state"], "incompatible");
+    fs::create_dir(path.join("modules"))?;
+    fs::write(path.join(entry), b"x")?;
+    assert_eq!(info(path)[1]["state"], "corrupt");
+    fs::write(path.join(entry), b"")?;
+    assert_eq!(info(path)[1]["state"], "unverified");
+    Ok(())
+}
+
+// Cache hits are verified per manifest, not inferred from the presence of adb.exe.
+pub(super) fn platform_cache(base:&Path)->Result<Value>{
+    let catalog=manifest(base)?;
+    let files:Vec<_>=catalog.files.iter().filter(|f|f.path.starts_with("sdk/platform-tools/")).collect();
+    ensure!(files.iter().any(|f|f.path==format!("sdk/platform-tools/{}", executable("adb"))),"随包平台工具清单不完整");
+    for item in &files{
+        check(base,item).context("随包平台工具缺失或校验失败，未进行联网下载")?;
+    }
+    Ok(json!({"component":"platform-tools","cached":true,"verifiedFiles":files.len(),
+        "downloaded":false,"source":"bundled","message":format!("已校验随包平台工具的 {} 个文件，没有发起下载",files.len())}))
+}
+
+#[test]
+fn platform_cache_rejects_missing_changed_or_unlisted_data()->Result<()>{
+    let tmp=tempfile::tempdir()?;
+    let root=tmp.path();
+    let name=format!("sdk/platform-tools/{}",executable("adb"));
+    let local=root.join(&name);
+    fs::create_dir_all(local.parent().unwrap())?;
+    let save=|entries:Value| fs::write(root.join("sandbox-manifest.json"),
+        json!({"schemaVersion":1,"components":[],"files":entries}).to_string());
+    save(json!([]))?;
+    assert!(platform_cache(root).is_err());
+    save(json!([{"path":name,"bytes":4,"sha256":format!("{:x}",Sha256::digest(b"demo"))}]))?;
+    assert!(platform_cache(root).is_err());
+    fs::write(&local,b"demo")?;
+    assert_eq!(platform_cache(root)?["verifiedFiles"],1);
+    fs::write(&local,b"edit")?;
+    assert!(platform_cache(root).is_err());
+    Ok(())
 }

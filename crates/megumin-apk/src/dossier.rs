@@ -280,11 +280,22 @@ fn profile(w: &WorkspaceState) -> Result<Value> {
         }
     }
     let rows:Vec<_>=index.rows.into_iter().map(|((kind,value),r)|json!({"kind":kind,"scope":address_scope(&value),"value":value,"count":r.count,"sources":r.sources,"location":r.location})).collect();
+    // Report only existing archive entries and the standard classes already indexed.
+    let mut by_dex = std::collections::BTreeMap::<&str,usize>::new();
+    for class in &s.classes { *by_dex.entry(&class.dex_file).or_default() += 1; }
+    let dex:Vec<_>=s.files.iter().filter(|f|f.kind=="dex").map(|f|json!({
+        "path":f.path,"bytes":f.size_bytes,"indexed":by_dex.get(f.path.as_str()).copied().unwrap_or(0)
+    })).collect();
+    let signals:Vec<_>=s.files.iter().filter(|f|f.path.starts_with("lib/"))
+        .filter(|f|matches!(f.name.as_str(),"libjiagu.so"|"libDexHelper.so"|"libshella.so"))
+        .map(|f|f.path.as_str()).take(16).collect();
+    let assessment=if s.standalone_dex() {"unknown"} else if !signals.is_empty()||s.summary.packer_hint.is_some() {"hint"}
+        else if dex.is_empty()||dex.iter().any(|entry|entry["indexed"]==0) {"unknown"} else {"none"};
     let value = json!({"workspaceId":s.id,"fileName":s.file_name,"sizeBytes":s.file_size_bytes,"summary":s.summary,
         "md5":format!("{:x}",Md5::digest(&w.bytes)),"sha1":format!("{:x}",Sha1::digest(&w.bytes)),"sha256":s.sha256,
         "certificates":archive.certificates,"signatureSchemes":archive.schemes,"v4":"需独立 .idsig 文件",
         "permissions":s.manifest.permissions,"components":s.manifest.components,"indicators":rows,
-        "skippedFiles":skipped,"indicatorLimitReached":index.limited});
+        "dexInventory":dex,"protection":{"assessment":assessment,"signals":signals},"skippedFiles":skipped,"indicatorLimitReached":index.limited});
     drop(s);
     w.put(CachedProfile(value.clone()));
     Ok(value)
@@ -292,13 +303,13 @@ fn profile(w: &WorkspaceState) -> Result<Value> {
 #[async_trait]
 impl MeguminPlugin for DossierPlugin {
     fn manifest(&self) -> PluginInfo {
-        builtin(ID, "基础档案", "安装包身份、证书、权限与静态外联线索")
+        builtin(ID, "基础档案", "身份、证书、权限、加壳迹象与 DEX 浏览")
     }
     fn tools(&self) -> Vec<ToolDescriptor> {
         vec![tool(
             ID,
             "dossier.get_full_profile",
-            "读取当前样本的基础档案与静态线索",
+            "读取基础档案、加壳迹象与 DEX 索引",
             "static",
             "ReadStatic",
             json!({}),

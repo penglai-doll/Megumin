@@ -1,3 +1,6 @@
+import {demoHash} from './api/bundledDemo';
+import { WorkspaceMemory, type Scratch } from './dock/workspaceMemory';
+import { ToolCatalog } from './dock/ToolPicker';
 import {WorkspaceTabBar} from './components/WorkspaceTabBar';
 import {DossierView} from './views/DossierView';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
@@ -54,7 +57,7 @@ import { ChomusukeDrawer } from './components/ChomusukeDrawer';
 import { OverviewView } from './views/OverviewView';
 import { StaticCodexView } from './views/StaticCodexView';
 const DynamicWorkbench=React.lazy(()=>import('./views/DynamicWorkbench').then(m=>({default:m.DynamicWorkbench})));
-import { GrimoirePluginsView } from './views/GrimoirePluginsView';
+import { GrimoirePluginsView, clearPluginDrafts } from './views/GrimoirePluginsView';
 import { FamiliarGateView } from './views/FamiliarGateView';
 
 import { SettingsProvider, usePrefs } from './settings';
@@ -66,6 +69,14 @@ import { SettingsModal } from './components/SettingsModal';
 import { SplitPane } from './components/SplitPane';
 import { ContextMenuProvider } from './components/ContextMenu';
 import { motion } from 'motion/react';
+// Keep visited views mounted and measurable. Hidden panels are inert, including tab stops.
+function WorkspaceView({ active, children }: { active: boolean; children: React.ReactNode }) {
+  const [visited, visit] = useState(active);
+  React.useLayoutEffect(() => { if (active) visit(true); }, [active]);
+  if (!visited && !active) return null;
+  return <div className="workspace-view" inert={!active} aria-hidden={!active}>{children}</div>;
+}
+
 export function App() {
   const client=useMemo(()=>new MeguminClient(),[]);
   return <SettingsProvider client={client}><Workbench/></SettingsProvider>;
@@ -73,7 +84,10 @@ export function App() {
 function Workbench() {
   const {client,t,settings,saved,ready,save,load:loadSettings}=usePrefs();
   const [rerunWizard, setRerunWizard] = useState(false);
-  const [settingsOpen,setSettingsOpen]=useState(false);
+  const [settingsOpen,setSettingsOpen]=useState<boolean | 'runtime'>(false);
+  const [fromDossier,setFromDossier]=useState(false);
+  const [returnToDynamic, setReturnToDynamic] = useState(false);
+  const [navigation, navigate] = useState(0);
   const [searchRequest,setSearchRequest]=useState(0);
   const [searchSeed,setSearchSeed]=useState('');
   const [traceDraft,setTraceDraft]=useState<Record<string,unknown>|null>(null);
@@ -95,7 +109,7 @@ function Workbench() {
   const [health, setHealth] = useState<EngineHealth>({
     status: 'ok',
     engine: 'megumin-preview-demo',
-    version: '0.1.3',
+    version: '0.1.7',
     activeWorkspaceId: DEMO_WORKSPACE.id,
     mcpEndpoint: 'http://127.0.0.1:7331/mcp',
     loadedPlugins: DEMO_PLUGINS.length,
@@ -103,9 +117,12 @@ function Workbench() {
     permissionMode: 'interactive',
   });
 
-  const [activeView, setActiveView] = useState<NavView>('overview');
+  const [activeView, setActiveView] = useState<NavView>(client.sample ? 'dynamic' : 'overview');
   const [staticSubTab, setStaticSubTab] = useState<'code' | 'manifest' | 'elf'>('code');
   const [workspace, setWorkspace] = useState<WorkspaceSnapshot>(DEMO_WORKSPACE);
+  const [openDrafts] = useState(() => new Map<string, Scratch>());
+  const memory = useMemo(() => openDrafts.get(workspace.id) ?? new Map<string, unknown>(), [openDrafts, workspace.id]);
+  React.useLayoutEffect(() => { openDrafts.set(workspace.id, memory); }, [openDrafts, memory, workspace.id]);
   const activeWorkspace = React.useRef(workspace.id);
   const eventHistory = React.useRef(new Map<string, DynamicEvent[]>());
   const [tabs,setTabs] = useState<WorkspaceTab[]>([]);
@@ -128,14 +145,18 @@ function Workbench() {
 
   // Plugins & Tools
   const [plugins, setPlugins] = useState<PluginInfo[]>(DEMO_PLUGINS);
-  const [tools, setTools] = useState<ToolDescriptor[]>(DEMO_TOOLS);
+  const [registryTools, setTools] = useState<ToolDescriptor[]>(DEMO_TOOLS);
+  const dexOnly=/\.dex$/i.test(workspace.fileName);
+  const tools=dexOnly ? registryTools.filter(t=>['ReadStatic','WriteAnnotation'].includes(t.permissionScope)&&!/^(apk\.|elf\.|rules\.|static\.resources$)/.test(t.id)) : registryTools;
   const [selectedRunnerTool, setSelectedRunnerTool] = useState<ToolDescriptor | null>(null);
   const [invocations, setInvocations] = useState<ToolInvocationRecord[]>(DEMO_INVOCATIONS);
 
   // Dynamic Analysis
-  const [devices, setDevices] = useState<DynamicDevice[]>(DEMO_DEVICES);
-  const [selectedDeviceId, setSelectedDeviceId] = useState<string>(DEMO_DEVICES[0].id);
-  const [processes, setProcesses] = useState<ProcessInfo[]>(DEMO_PROCESSES);
+  const [devices, setDevices] = useState<DynamicDevice[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState('');
+  const [instanceId, setInstanceId] = useState<string>();
+  const ownedSelections = React.useRef(new Map<string,string>());
+  const [processes, setProcesses] = useState<ProcessInfo[]>([]);
   const [probes, setProbes] = useState<ProbeTemplate[]>(DEMO_PROBES);
   const [dynamicSession, setDynamicSession] = useState<DynamicSessionInfo | null>(null);
   const [dynamicEvents, setDynamicEvents] = useState<DynamicEvent[]>(
@@ -143,40 +164,56 @@ function Workbench() {
   );
 
   // Chomusuke AI Drawer
-  const [aiDrawerOpen, setAiDrawerOpen] = useState(()=>window.innerWidth>=1280);
+  const [aiDrawerOpen, setAiDrawerOpen] = useState(false);
   const [aiConfig, setAiConfig] = useState<AiConfig>(DEMO_AI_CONFIG);
   const [aiMessages, setAiMessages] = useState<AiChatMessage[]>(DEMO_AI_MESSAGES);
   const [aiSending, setAiSending] = useState(false);
 
   // Overlays
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const closePalette = useCallback(() => setPaletteOpen(false), []);
   const [uploadOpen, setUploadOpen] = useState(false);
 
   const deviceRequest = React.useRef(0);
-  const selectDevice = useCallback(async (id:string) => {
+  const selectDevice = useCallback(async (id:string, generation?: string) => {
+    if (dynamicSession && id !== selectedDeviceId) {
+      setNotice('当前会话仍在运行，请先断开会话再切换设备');
+      return;
+    }
     const request = ++deviceRequest.current;
+    if (generation && id) ownedSelections.current.set(id, generation);
+    const instance = ownedSelections.current.get(id);
+    setInstanceId(instance);
     setSelectedDeviceId(id);
     setProcesses([]);
     if (!id) return;
     try {
+      if (instance) {
+        const result = await client.invokeTool('emulator.sandbox_status', {target:'preset', instanceId:instance});
+        const guest = result.data as {owned?:boolean; instanceId?:string; device?:{serial?:string}} | undefined;
+        if (request !== deviceRequest.current) return;
+        if (!result.ok || !guest?.owned || guest.instanceId !== instance || guest.device?.serial !== id) {
+          setNotice('专属沙箱实例已失效，请重新启动或选择设备');
+          return;
+        }
+      }
       const found = await client.getProcesses(id);
       if(request===deviceRequest.current) setProcesses(found);
     } catch(e) {
       if(request===deviceRequest.current) setNotice('读取设备进程失败 · '+String(e));
     }
-  }, [client]);
+  }, [client, dynamicSession, selectedDeviceId]);
   const bootstrap = useCallback(async () => {
     const { live, health: h } = await client.checkHealth();
     await loadSettings();
     setIsLive(live);
     setHealth(h);
 
-    const [ws, plg, tls, inv, devs, prb, aiCfg] = await Promise.all([
+    const [ws, plg, tls, inv, prb, aiCfg] = await Promise.all([
       client.getCurrentWorkspace(),
       client.getPlugins(),
       client.getTools(),
       client.getInvocations(),
-      client.getDynamicDevices(),
       client.getProbes(),
       client.getAiConfig(),
     ]);
@@ -188,7 +225,6 @@ function Workbench() {
     setPlugins(plg);
     setTools(tls);
     setInvocations(inv);
-    setDevices(devs);
     setProbes(prb);
     setAiConfig(aiCfg);
     if (live) {
@@ -207,9 +243,7 @@ function Workbench() {
       setClassDetail(null);
     }
 
-    const firstOnline = devs.find(d=>d.status==='online');
-    await selectDevice(firstOnline?.id ?? '');
-  }, [client,loadSettings,selectDevice]);
+  }, [client,loadSettings]);
 
   useEffect(() => {
     void bootstrap();
@@ -285,6 +319,7 @@ function Workbench() {
     (className: string, line?: number) => {
       setActiveView('static');
       setStaticSubTab('code');
+      navigate(n => n + 1);
       void handleSelectClass(className, line);
     },
     [handleSelectClass]
@@ -306,6 +341,7 @@ function Workbench() {
   );
 
   const handleCastExplosion = useCallback(async () => {
+    if (dexOnly) {setNotice('独立 DEX 已索引，请在基础档案选择类后阅读代码');return}
     if (explosionCasting) return;
     setActiveView('overview');
     setExplosionCasting(true);
@@ -326,7 +362,7 @@ function Workbench() {
     } catch(error) { setNotice(String(error)); } finally {
       setExplosionCasting(false);
     }
-  }, [explosionCasting, client, isLive]);
+  }, [explosionCasting, client, isLive,dexOnly]);
 
   const handleSendAi = useCallback(
     async (prompt: string) => {
@@ -374,17 +410,21 @@ function Workbench() {
     try{
       const ws=await operation();
       if(workspace.id!==ws.id && workspace.id) views.current.set(workspace.id,{view:activeView,sub:staticSubTab,cls:selectedClassName,line:highlightLine,messages:aiMessages});
-      if(closing){views.current.delete(closing);previewSamples.current.delete(closing);eventHistory.current.delete(closing);}
+      if(closing){openDrafts.delete(closing);clearPluginDrafts(closing);views.current.delete(closing);previewSamples.current.delete(closing);eventHistory.current.delete(closing);}
       if(!client.isLive && ws.id)previewSamples.current.set(ws.id,ws);
       if(client.isLive)setTabs(await client.requestJson('/api/workspaces'));
       else setTabs([...previewSamples.current.values()].map(w=>({id:w.id,fileName:w.fileName,...w.summary})));
       if(ws.id===workspace.id)return;
+      if(client.isLive){
+        ++deviceRequest.current;
+        setSelectedDeviceId('');setInstanceId(undefined);setProcesses([]);
+      }
       const view=views.current.get(ws.id);
       ++classRequest.current;
       activeWorkspace.current = ws.id;
       setClassDetail(null);setWorkspace(ws);setLiveStages(null);setDynamicEvents(eventHistory.current.get(ws.id) ?? []);setDynamicSession(null);
-      setTraceDraft(null);setAiMessages(view?.messages??[]);setStaticSubTab(view?.sub??'code');
-      setActiveView(view?.view??'overview');setHighlightLine(view?.line??null);
+      setSelectedRunnerTool(null);setSearchRequest(0);navigate(0);setReturnToDynamic(false);setFromDossier(false);setTraceDraft(null);setAiMessages(view?.messages??[]);setStaticSubTab(view?.sub??'code');
+      setActiveView(view?.view??(/\.dex$/i.test(ws.fileName)?'dossier':'overview'));setHighlightLine(view?.line??null);
       const cls=view?.cls || ws.classes[0]?.className || '';
       setSelectedClassName(cls);
       if(cls)await handleSelectClass(cls,view?.line??undefined);
@@ -434,7 +474,7 @@ function Workbench() {
       toggleAiDrawer: () => setAiDrawerOpen((v) => !v),
       aiDrawerOpen,
       triggerExplosion: () => void handleCastExplosion(),
-      canExplode: Boolean(workspace.id) && !explosionCasting,
+      canExplode: !dexOnly && Boolean(workspace.id) && !explosionCasting,
       askAi: (prompt: string) => void handleSendAi(prompt),
       refreshEngine: () => void bootstrap(),
       isLive,
@@ -453,6 +493,11 @@ function Workbench() {
   );
 
   return (
+    <WorkspaceMemory.Provider value={memory}>
+    <ToolCatalog.Provider value={{ tools, open: tool => {
+      setSelectedRunnerTool({...tool});
+      setActiveView('plugins');
+    } }}>
     <ContextMenuProvider actions={contextMenuActions}>
     <div className="app-frame flex flex-col bg-[color:var(--surface-low,#050508)] text-[#f5f2fa] overflow-hidden select-none">
       {/* Top Luxury Obsidian Desktop Titlebar (Tauri v2 Ready) */}
@@ -469,7 +514,7 @@ function Workbench() {
               <div className="font-arcane font-bold tracking-[0.16em] text-[14px] text-white flex items-center gap-2">
                 <span>MEGUMIN</span>
                 <span className="font-mono-code text-[9.5px] tracking-normal px-1.5 py-0.5 rounded bg-[#d9a441]/15 text-[#f6d27a] border border-[#d9a441]/35">
-                  v{health.version}
+                  {import.meta.env.VITE_MEGUMIN_TRIAL ? '本地试用' : 'v' + health.version}
                 </span>
               </div>
               <div className="text-[10px] text-[#7e7496] tracking-wider mt-0.5">
@@ -483,10 +528,13 @@ function Workbench() {
           <WorkspaceTabBar tabs={tabs} active={workspace.id} base={client.baseUrl} disabled={changing||explosionCasting||aiSending||!!dynamicSession} activate={activate} close={closeTab} add={()=>setUploadOpen(true)} />
         </div>
 
+        {client.sample && client.isTauriDesktop && (
+          <button className="command leave-sample" onClick={() => location.search = ''}>退出示例</button>
+        )}
         {/* Center Raycast-Style Glass Command Launcher */}
         <button
           onClick={() => setPaletteOpen(true)}
-          className="hidden md:flex items-center justify-between gap-4 w-full max-w-md px-3.5 py-1.5 rounded-xl bg-[color:var(--surface-low,#07060c)]/90 hover:bg-[color:var(--surface-high,#120e1e)] border border-white/[0.08] hover:border-[#d9a441]/45 text-xs text-[#83799a] transition-all cursor-pointer shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]"
+          className="title-search hidden md:flex items-center justify-between gap-4 w-full max-w-md px-3.5 py-1.5 rounded-xl bg-[color:var(--surface-low,#07060c)]/90 hover:bg-[color:var(--surface-high,#120e1e)] border border-white/[0.08] hover:border-[#d9a441]/45 text-xs text-[#83799a] transition-all cursor-pointer shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]"
         >
           <span className="flex items-center gap-2 truncate">
             <Search className="w-3.5 h-3.5 text-[#f6d27a]" />
@@ -501,11 +549,11 @@ function Workbench() {
         <div className="flex items-center gap-2 shrink-0">
           <button
             onClick={handleCastExplosion}
-            disabled={explosionCasting || !workspace.id}
+            disabled={dexOnly||explosionCasting || !workspace.id}
             className="explosion-btn px-4 py-1.5 rounded-xl text-[11.5px] font-arcane font-bold text-white tracking-[0.12em] flex items-center gap-1.5 cursor-pointer disabled:opacity-75"
           >
             <Flame className="w-3.5 h-3.5 text-[#fef3c7]" />
-            <span>{t(explosionCasting?'analyzing':'analyze')}</span>
+            <span>{dexOnly?'DEX · 仅静态':t(explosionCasting?'analyzing':'analyze')}</span>
           </button>
 
           <button
@@ -517,7 +565,7 @@ function Workbench() {
           </button>
 
           <button
-            onClick={() => void bootstrap()}
+            onClick={() => { if (!client.sample) void bootstrap(); }}
             className={`hidden xl:flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-[11px] font-mono-code border cursor-pointer ${
               isLive
                 ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-300'
@@ -526,14 +574,15 @@ function Workbench() {
             title={
               isLive
                 ? '已直连本地 Rust 引擎'
-                : '高保真前端预览模式 · 启动 Rust 后端后自动切换 LIVE'
+                : client.sample ? '正在使用合成记录' : '未连接引擎，点击重试'
             }
           >
             {isLive ? <Wifi className="w-3 h-3" /> : <WifiOff className="w-3 h-3" />}
-            <span>{isLive ? '本地引擎' : '离线预览'}</span>
+            <span>{isLive ? '本地引擎' : client.sample ? '合成示例' : '离线预览'}</span>
           </button>
 
           <button
+            aria-label={t('assistant')} aria-expanded={aiDrawerOpen}
             onClick={() => setAiDrawerOpen((v) => !v)}
             className={`flex items-center gap-2 pl-1.5 pr-3 py-1 rounded-xl border text-xs font-medium transition-all cursor-pointer ${
               aiDrawerOpen
@@ -562,6 +611,7 @@ function Workbench() {
             return (
               <button
                 key={item.id}
+                disabled={dexOnly && (item.id==='dynamic'||item.id==='overview')}
                 onClick={() => setActiveView(item.id)}
                 title={t(item.id)} aria-label={t(item.id)} aria-current={active?'page':undefined}
                 className={`relative group w-[54px] py-2 rounded-xl flex flex-col items-center justify-center gap-1 transition-all cursor-pointer ${
@@ -574,7 +624,7 @@ function Workbench() {
                   <motion.span layoutId="nav-highlight" transition={{duration:settings.appearance.motion==="reduced"?0:.18}} className="absolute -left-[8px] top-2.5 bottom-2.5 w-[3px] rounded-r-full bg-gradient-to-b from-[#f6d27a] to-[#e63946]" />
                 )}
                 <Icon className={`w-[18px] h-[18px] ${active ? 'text-[#ff5c77]' : ''}`} />
-                <span className="text-[9px] font-mono-code tracking-tight">{t(item.id)}</span>
+                <span className="text-[9px] font-mono-code tracking-tight">{!settings.appearance.chuunibyou && item.id === 'static' ? '静态分析' : !settings.appearance.chuunibyou && item.id === 'mcp' ? 'AI / MCP' : t(item.id)}</span>
               </button>
             );
           })}
@@ -583,9 +633,9 @@ function Workbench() {
         </nav>
 
         {/* Center Active View */}
-        <SplitPane key={aiDrawerOpen?'open':'closed'} id={aiDrawerOpen?'assistant':'main'} initial={aiDrawerOpen?[.73,.27]:[1]}>
-        <main key={activeView} className="flex-1 min-w-0 h-full overflow-hidden select-text">
-          {activeView === 'overview' && (
+        <SplitPane id="assistant" collapsed={aiDrawerOpen ? undefined : 'last'} initial={[.73,.27]}>
+        <main className="workspace-root flex-1 min-w-0 h-full overflow-hidden select-text">
+          {!dexOnly && activeView === 'overview' && (
             <OverviewView onOpenApk={()=>setUploadOpen(true)}
               workspace={workspace}
               explosionCasting={explosionCasting}
@@ -598,15 +648,20 @@ function Workbench() {
               }
               onOpenStaticTab={(sub) => {
                 setStaticSubTab(sub);
+                navigate(n => n + 1);
                 setActiveView('static');
               }}
               onOpenDynamic={() => setActiveView('dynamic')}
             />
           )}
 
-          {activeView === 'dossier' && <DossierView key={workspace.id} workspace={workspace} jump={handleJumpToClass} />}
-          {activeView === 'static' && (
-            <StaticCodexView key={workspace.id} searchRequest={searchRequest} searchSeed={searchSeed} onProbe={v=>{setTraceDraft(v);setActiveView("dynamic")}}
+          <WorkspaceView key={'dossier/'+workspace.id} active={activeView==='dossier'||(dexOnly&&['overview','dynamic'].includes(activeView))}>
+            <DossierView key={workspace.id} workspace={workspace} jump={(name,line)=>{setFromDossier(true);setReturnToDynamic(false);handleJumpToClass(name,line)}}/>
+          </WorkspaceView>
+          <WorkspaceView key={'static/'+workspace.id} active={activeView === 'static'}>
+            <StaticCodexView key={workspace.id} active={activeView === 'static'} navigation={navigation}
+              returnLabel={fromDossier?'返回基础档案':'返回动态分析'}
+              onReturn={fromDossier?()=>{setFromDossier(false);setActiveView('dossier')}:returnToDynamic ? () => { setReturnToDynamic(false); setActiveView('dynamic'); } : undefined} searchRequest={searchRequest} searchSeed={searchSeed} onProbe={v=>{setTraceDraft(v);setActiveView("dynamic")}}
               workspace={workspace}
               activeSubTab={staticSubTab}
               onChangeSubTab={setStaticSubTab}
@@ -622,18 +677,17 @@ function Workbench() {
               }
               onAskAiPrompt={(p) => void handleSendAi(p)}
             />
-          )}
-
-          {activeView === 'dynamic' && (
-            <React.Suspense fallback={<p className="empty-pane">正在载入动态工作台…</p>}><DynamicWorkbench workspace={workspace} key={workspace.id} workspaceId={workspace.id} pkg={workspace.summary.packageName}
+          </WorkspaceView>
+          {!dexOnly && <WorkspaceView key={'dynamic/'+workspace.id} active={activeView === 'dynamic'}>
+            <React.Suspense fallback={<p className="empty-pane">正在载入动态工作台…</p>}><DynamicWorkbench active={activeView === 'dynamic'} workspace={workspace} key={workspace.id} workspaceId={workspace.id} pkg={workspace.summary.packageName}
               devices={devices} processes={processes} probes={probes} session={dynamicSession} events={dynamicEvents}
-              selectedDevice={selectedDeviceId} selectDevice={selectDevice} refresh={()=>{void client.getDynamicDevices().then(setDevices).catch(e=>setNotice(String(e)))}}
-              setSession={setDynamicSession} draft={traceDraft} source={classDetail} jump={handleJumpToClass}
+              selectedDevice={selectedDeviceId} instanceId={instanceId} selectDevice={selectDevice} refresh={() => { void client.getDynamicDevices().then(setDevices).catch(e => setNotice(String(e))); }}
+              setSession={setDynamicSession} draft={traceDraft} source={classDetail} openSettings={() => setSettingsOpen('runtime')}
+              jump={(name,line) => { setFromDossier(false);setReturnToDynamic(true); handleJumpToClass(name, line); }}
               ask={prompt => void handleSendAi(prompt)} /></React.Suspense>
-          )}
-
-          {activeView === 'plugins' && (
-            <GrimoirePluginsView
+          </WorkspaceView>}
+          <WorkspaceView key={'plugins/'+workspace.id} active={activeView === 'plugins'}>
+            <GrimoirePluginsView workspaceId={workspace.id} currentClass={selectedClassName} sessionId={dynamicSession?.sessionId} deviceId={selectedDeviceId} instanceId={instanceId}
               plugins={plugins}
               tools={tools}
               initialTool={selectedRunnerTool}
@@ -648,13 +702,16 @@ function Workbench() {
               }}
               onInvokeTool={async (toolId, args) => {
                 const rec = await client.invokeTool(toolId, args);
+                if (rec.ok && (toolId==='dynamic.detach' ||
+                    (toolId==='synergy.stop' && (rec.data as {detached?:boolean})?.detached))) {
+                  setDynamicSession(cur=>cur && cur.sessionId===args.sessionId ? null : cur);
+                }
                 setInvocations((prev) => [rec, ...prev].slice(0, 80));
                 return rec;
               }}
             />
-          )}
-
-          {activeView === 'mcp' && (
+          </WorkspaceView>
+          <WorkspaceView key={'mcp/'+workspace.id} active={activeView === 'mcp'}>
             <FamiliarGateView
               health={health}
               aiConfig={aiConfig}
@@ -668,12 +725,12 @@ function Workbench() {
                 setHealth((prev) => ({ ...prev, permissionMode: next }));
               }}
             />
-          )}
+          </WorkspaceView>
         </main>
 
         {/* Right Dockable Chomusuke AI Familiar */}
-        {aiDrawerOpen && <ChomusukeDrawer
-          open={aiDrawerOpen}
+        <ChomusukeDrawer
+          open
           onClose={() => setAiDrawerOpen(false)}
           messages={aiMessages}
           aiConfig={aiConfig}
@@ -682,7 +739,7 @@ function Workbench() {
           onSend={(p) => void handleSendAi(p)}
           onJumpToClass={handleJumpToClass}
           onOpenSettings={() => setSettingsOpen(true)}
-        />}</SplitPane>
+        /></SplitPane>
       </div>
 
       {/* Swiss-Precision Bottom Telemetry Bar */}
@@ -690,7 +747,7 @@ function Workbench() {
         <div className="flex items-center gap-3 truncate">
           <span className="text-[#f6d27a] flex items-center gap-1">
             <Sparkles className="w-3 h-3 text-[#ff4760]" />
-            {workspace.explosion
+            {!isLive ? '示例数据' : workspace.explosion
               ? `${t('done')} (${(workspace.explosion.totalDurationMs / 1000).toFixed(2)}s)`
               : t('ready')}
           </span>
@@ -708,18 +765,18 @@ function Workbench() {
           <span>权限 · {term(health.permissionMode)}</span>
           <span>·</span>
           <span className={isLive ? 'text-emerald-400' : 'text-[#f6d27a]'}>
-            {isLive ? client.baseUrl : '前端预览'}
+            {isLive ? client.baseUrl : client.sample ? '示例模式' : '未连接引擎'}
           </span>
         </div>
       </footer>
 
-      {ready && (!saved.appearance.onboardingCompleted || rerunWizard) && <OnboardingWizard finished={()=>setRerunWizard(false)} />}
-      {settingsOpen && <SettingsModal onWizard={()=>{setSettingsOpen(false);setRerunWizard(true)}} close={()=>setSettingsOpen(false)} onApplied={()=>{void Promise.all([client.getAiConfig(),client.checkHealth(),client.getTools(),client.getPlugins()]).then(([a,h,t,p])=>{setAiConfig(a);setHealth(h.health);setTools(t);setPlugins(p)})}}/>}
+      {ready && ((!client.sample && !saved.appearance.onboardingCompleted) || rerunWizard) && <OnboardingWizard finished={()=>setRerunWizard(false)} />}
+      {settingsOpen && <SettingsModal initial={settingsOpen === 'runtime' ? 'runtime' : 'appearance'} onWizard={()=>{setSettingsOpen(false);setRerunWizard(true)}} close={()=>setSettingsOpen(false)} onApplied={()=>{void Promise.all([client.getAiConfig(),client.checkHealth(),client.getTools(),client.getPlugins()]).then(([a,h,t,p])=>{setAiConfig(a);setHealth(h.health);setTools(t);setPlugins(p)})}}/>}
       {exportNotice && !notice && <button role="status" className="app-notice" onClick={()=>setExportNotice('')}>{exportNotice} ×</button>}
       {notice && <button role="alert" className="app-notice" onClick={()=>setNotice('')}>{notice} ×</button>}
       <CommandPalette
         open={paletteOpen}
-        onClose={() => setPaletteOpen(false)}
+        onClose={closePalette}
         workspace={workspace}
         tools={tools}
         onJumpToClass={handleJumpToClass}
@@ -735,11 +792,17 @@ function Workbench() {
         open={uploadOpen}
         onClose={() => setUploadOpen(false)}
         isLiveBackend={isLive}
+        onDemo={async file=>{
+          if(workspace.sha256?.toLowerCase()!==demoHash)await handleUploadApk(file);
+          setActiveView('dynamic');
+        }}
         onUploadFile={handleUploadApk}
         onOpenPath={handleOpenApkPath}
       />
     </div>
     </ContextMenuProvider>
+    </ToolCatalog.Provider>
+    </WorkspaceMemory.Provider>
   );
 }
 

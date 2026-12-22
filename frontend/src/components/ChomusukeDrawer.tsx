@@ -60,7 +60,7 @@ export const ChomusukeDrawer: React.FC<ChomusukeDrawerProps> = ({
   };
 
   return (
-    <aside className="w-full min-w-0 h-full bg-[color:var(--surface-low,#0b0913)]/95 backdrop-blur-xl border-l border-white/[0.08] flex flex-col shadow-[-12px_0_40px_rgba(0,0,0,0.65)]">
+    <aside className="assistant-drawer w-full min-w-0 h-full bg-[color:var(--surface-low,#0b0913)]/95 backdrop-blur-xl border-l border-white/[0.08] flex flex-col shadow-[-12px_0_40px_rgba(0,0,0,0.65)]">
       {/* Luxury Familiar Header with Bespoke Chomusuke Artwork */}
       <div className="px-4 py-3 border-b border-white/[0.08] flex items-center justify-between shrink-0 bg-gradient-to-r from-[#161026] via-[#110d1e] to-[#170e1c]">
         <div className="flex items-center gap-3 min-w-0">
@@ -77,9 +77,7 @@ export const ChomusukeDrawer: React.FC<ChomusukeDrawerProps> = ({
               <span className="text-[13.5px] font-arcane font-bold tracking-wider text-white">
                 {t('assistant')}
               </span>
-              <span className="text-[9.5px] px-1.5 py-0.5 rounded bg-[#9d6bff]/20 text-[#d4bcff] border border-[#9d6bff]/40 font-mono-code">
-                分析助手
-              </span>
+
             </div>
             <button
               onClick={onOpenSettings}
@@ -90,7 +88,7 @@ export const ChomusukeDrawer: React.FC<ChomusukeDrawerProps> = ({
           </div>
         </div>
         <button
-          onClick={onClose}
+          aria-label="关闭分析助手" onClick={onClose}
           className="p-1.5 rounded-lg text-[#8d82a3] hover:text-white hover:bg-white/[0.07] cursor-pointer"
         >
           <X className="w-4 h-4" />
@@ -189,7 +187,7 @@ export const ChomusukeDrawer: React.FC<ChomusukeDrawerProps> = ({
       </div>
 
       {/* Quick Analysis Prompts */}
-      <div className="px-3.5 py-2 border-t border-white/[0.06] flex flex-wrap gap-1.5 bg-[color:var(--surface-high,#0e0b18)]">
+      <div className="assistant-prompts px-3.5 py-2 border-t border-white/[0.06] flex flex-wrap gap-1.5 bg-[color:var(--surface-high,#0e0b18)]">
         {QUICK_PROMPTS.map((q) => (
           <button
             key={q.label}

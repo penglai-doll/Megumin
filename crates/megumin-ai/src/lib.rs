@@ -535,7 +535,9 @@ impl MeguminPlugin for AiPlugin {
                         }
                     }
                 }
-                Ok(json!({"flow":flow,"links":links,"sources":sources}))
+                // Summaries deliberately exclude URL, headers, body values and source excerpts.
+                let explanation = explain_response(&flow, links.as_array().map_or(0, Vec::len), sources.len());
+                Ok(json!({"flow":flow,"links":links,"sources":sources,"explanation":explanation,"basis":"local"}))
             }
             "ai.generate_native_probe" => {
                 let k = self.kernel.upgrade().context("kernel stopped")?;
@@ -633,11 +635,85 @@ impl MeguminPlugin for AiPlugin {
                     .iter()
                     .find(|cl| cl.class_name == k)
                     .context("unknown class")?;
-                Ok(
-                    json!({"class":cl,"findings":s.findings.iter().filter(|f|f.location.class_name.as_deref()==Some(k)).collect::<Vec<_>>()}),
-                )
+                let matches: Vec<_> = s.findings.iter()
+                    .filter(|f| f.location.class_name.as_deref()==Some(k)).collect();
+                let explanation = format!(
+                    "这个类来自 {}，声明了 {} 个方法和 {} 个字段。方法描述操作，字段保存状态。当前静态检查有 {} 条发现定位到这个类。类索引不能证明代码已经运行，也不能单凭条数判断安全性。",
+                    cl.dex_file, cl.method_count, cl.field_count, matches.len()
+                );
+                Ok(json!({"class":cl,"findings":matches,"explanation":explanation,"basis":"local"}))
             }
             _ => bail!("unknown AI tool"),
         }
+    }
+}
+
+fn explain_response(flow: &Value, links: usize, excerpts: usize) -> String {
+    let method = match flow["method"].as_str() {
+        Some(m @ ("GET" | "HEAD" | "POST" | "OPTIONS" | "PATCH" | "PUT" | "DELETE")) => m,
+        _ => "此",
+    };
+    let code = flow["status"].as_u64().unwrap_or(0);
+    let meaning = match code {
+        204 => "服务端表示成功，无响应正文",
+        200..=299 => "服务端报告请求成功，业务结果还要看正文",
+        300..=399 => "请查看重定向或缓存状态",
+        400..=499 => "服务端未接受本次请求，可核对请求参数与权限",
+        500..=599 => "服务端返回错误",
+        _ => "未确认最终 HTTP 响应",
+    };
+    let status = if code == 0 { "未知".to_owned() } else { code.to_string() };
+    let body = &flow["responseBody"];
+    // Only numeric lengths, boolean flags and fixed labels can reach the explanation.
+    // Raw body, Content-Type parameters and unknown media types stay in the detail.
+    let mut preview = match body["bytes"].as_u64() {
+        Some(0) => "这条记录的响应正文为 0 字节。".to_owned(),
+        Some(n) => format!("已记录 {n} 字节响应正文。"),
+        None => "没有记录响应正文长度。".to_owned(),
+    };
+    let media = flow["mime"].as_str().unwrap_or("").split(';').next().unwrap_or("").trim();
+    let label = match media.to_ascii_lowercase().as_str() {
+        "application/json" | "application/problem+json" => Some("JSON"),
+        "text/html" => Some("HTML"),
+        "text/plain" => Some("纯文本"),
+        "application/xml" | "text/xml" => Some("XML"),
+        "application/octet-stream" => Some("二进制"),
+        _ => None,
+    };
+    if let Some(label) = label {
+        preview.push_str(&format!("响应声明的类型为 {label}。"));
+    }
+    if body["truncated"] == true || body["textTruncated"] == true {
+        preview.push_str("正文预览已截断，不能据此判断完整内容。");
+    }
+    let evidence = if links == 0 {
+        "当前记录还没有匹配到源码证据，无法据此排除应用发起了请求。".to_string()
+    } else {
+        format!("命中 {links} 条关联，取得 {excerpts} 段源码，仍需核对调用位置。")
+    };
+    format!("{method} 请求 · 状态 {status}。{meaning}。{preview}{evidence}")
+}
+
+#[cfg(test)]
+mod local_summary_tests {
+    use super::*;
+    #[test]
+    fn response_explanations_use_only_typed_record_metadata() {
+        let v = json!({"method":"GET","status":200,"mime":"Application/JSON; charset=secret",
+            "responseBody":{"bytes":43,"text":"secret","textTruncated":true,"base64":"secret"}});
+        let s = explain_response(&v, 0, 0);
+        assert!(s.contains("43 字节") && s.contains("JSON") && s.contains("截断"));
+        assert!(!s.contains("secret"));
+        let e = explain_response(&json!({"status":200,"mime":"private/secret","responseBody":{"bytes":0}}), 0, 0);
+        assert!(e.contains("0 字节") && !e.contains("secret"));
+        let missing = explain_response(&json!({"status":200,"responseBody":{"bytes":"secret"}}), 0, 0);
+        assert!(missing.contains("没有记录响应正文长度") && !missing.contains("0 字节") && !missing.contains("secret"));
+    }
+    #[test]
+    fn summaries_are_bounded_to_safe_evidence() {
+        let v=json!({"method":"x-secret","status":200,"url":"secret","responseBody":{"text":"secret","truncated":true}});
+        let text=explain_response(&v,0,0);
+        assert!(!text.contains("secret") && text.contains("截断") && text.contains("无法据此"));
+        assert!(explain_response(&json!({"status":503}),1,0).contains("服务端返回错误"));
     }
 }

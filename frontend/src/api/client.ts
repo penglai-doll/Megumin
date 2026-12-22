@@ -46,6 +46,7 @@ declare global {
 export class MeguminClient {
   public baseUrl: string;
   public isLive: boolean = false;
+  public readonly sample = typeof location !== 'undefined' && new URLSearchParams(location.search).has('sample');
   public isTauriDesktop: boolean = false;
 
   constructor(baseUrl = DEFAULT_BASE) {
@@ -62,11 +63,12 @@ export class MeguminClient {
         this.isTauriDesktop = true;
       }
     } catch {
-      // Fall back to default loopback engine URL
+      throw Error('桌面引擎未启动，已阻止连接其他本地服务');
     }
   }
 
   public async requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+    if (this.sample) throw Error('示例模式不连接本地引擎');
     const controller = new AbortController();
     const isLong =
       [
@@ -135,8 +137,9 @@ export class MeguminClient {
   }
 
   async checkHealth(): Promise<{ live: boolean; health: EngineHealth }> {
-    await this.resolveTauriEngineUrl();
     try {
+      if (this.sample) throw Error('示例模式');
+      await this.resolveTauriEngineUrl();
       const health = await this.requestJson<EngineHealth>('/api/health');
       this.isLive = true;
       return { live: true, health };
@@ -147,7 +150,7 @@ export class MeguminClient {
         health: {
           status: 'ok',
           engine: 'megumin-preview-demo',
-          version: '0.1.3',
+          version: '0.1.7',
           activeWorkspaceId: DEMO_WORKSPACE.id,
           mcpEndpoint: `${this.baseUrl}/mcp`,
           loadedPlugins: DEMO_PLUGINS.length,
@@ -261,6 +264,10 @@ export class MeguminClient {
       );
     }
     const existing = DEMO_CLASS_DETAILS[className];
+    if (existing && this.sample && className === 'com.crimson.vault.net.ApiClient') {
+      const { catalogExample } = await import('../data/readingSample');
+      return catalogExample(existing);
+    }
     if (existing) return structuredClone(existing);
     return {
       className,

@@ -234,10 +234,7 @@ pub fn command(bin: &Path) -> Command {
     cmd.creation_flags(0x08000000);
     cmd
 }
-pub async fn output(cmd: Command) -> Result<String> {
-    output_with_timeout(cmd, 30, "Android tool").await
-}
-async fn output_with_timeout(mut cmd: Command, seconds: u64, operation: &str) -> Result<String> {
+pub(super) async fn output_with_timeout(mut cmd: Command, seconds: u64, operation: &str) -> Result<String> {
     use tokio::io::{AsyncRead, AsyncReadExt};
     async fn bounded(pipe: impl AsyncRead + Unpin) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
@@ -286,6 +283,14 @@ async fn output_with_timeout(mut cmd: Command, seconds: u64, operation: &str) ->
 }
 pub async fn adbcmd(c: &ToolContext, serial: Option<&str>, args: &[&str]) -> Result<String> {
     let mut cmd = command(&adb(c)?);
+    if preflight::is_pinned(c) {
+        // Use the same loopback endpoint as the server's AdbClient, even if
+        // an unrelated Android tool configured an ADB_SERVER_SOCKET override.
+        cmd.env_remove("ADB_SERVER_SOCKET")
+            .env_remove("ANDROID_ADB_SERVER_ADDRESS")
+            .env_remove("ANDROID_SERIAL")
+            .args(["-P", &instance::endpoint().port().to_string()]);
+    }
     if let Some(serial) = serial {
         ensure!(
             megumin_dynamic::screen::local_device(serial),

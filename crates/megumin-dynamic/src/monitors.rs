@@ -5,6 +5,71 @@ pub struct Monitor {
     pub engine: Arc<HybridDynamicEngine>,
     pub inspector: bool,
 }
+fn sql_query(a: &Value) -> Result<String> {
+    let page = a["page"].as_u64().unwrap_or(0).min(10000) * 100;
+    let query = if let Some(sql) = a["sql"].as_str().filter(|v| !v.trim().is_empty()) {
+        let sql = sql.trim().trim_end_matches(';').trim_end();
+        ensure!(
+            sql.len() <= 4000 && !sql.chars().any(char::is_control),
+            "查询过长或含控制字符"
+        );
+        let low = sql.to_ascii_lowercase();
+        if low.starts_with("pragma ") {
+            ensure!(sqlite::read_pragma(&low), "仅允许只读的 SQLite 元数据查询");
+            sql.to_owned()
+        } else {
+            ensure!(
+                low.starts_with("select ")
+                    && ![
+                        ";",
+                        "--",
+                        "/*",
+                        "readfile",
+                        "writefile",
+                        "load_extension",
+                        "pragma_"
+                    ]
+                    .iter()
+                    .any(|t| low.contains(t)),
+                "请输入单条只读 SELECT 查询"
+            );
+            format!("SELECT * FROM ({sql}) LIMIT 100 OFFSET {page}")
+        }
+    } else if let Some(table) = a["table"].as_str() {
+        if a["includeSchema"] == true || a.get("databaseBase64").is_some() {
+            ensure!(
+                !table.is_empty() && table.len() <= 512 && !table.chars().any(char::is_control),
+                "无效的表名"
+            );
+            format!(
+                "SELECT * FROM \"{}\" LIMIT 100 OFFSET {page}",
+                table.replace('"', "\"\"")
+            )
+        } else {
+            ensure!(
+                identifier(table)
+                    && table
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                "invalid table"
+            );
+            format!("SELECT * FROM [{table}] LIMIT 100 OFFSET {page}")
+        }
+    } else {
+        "SELECT name,type FROM sqlite_master ORDER BY name LIMIT 500".into()
+    };
+
+    if (a["includeSchema"] == true || a.get("databaseBase64").is_some())
+        && query.ends_with(&format!("LIMIT 100 OFFSET {page}"))
+    {
+        return Ok(format!(
+            "{}LIMIT 101 OFFSET {page}",
+            query.trim_end_matches(&format!("LIMIT 100 OFFSET {page}"))
+        ));
+    }
+    Ok(query)
+}
+
 fn identifier(s: &str) -> bool {
     !s.is_empty()
         && s.len() < 220
@@ -126,9 +191,14 @@ impl MeguminPlugin for Monitor {
                     json!({"sessionId":s,"name":s}),
                 ),
                 (
+                    "sysmon.query_export",
+                    "查看用户主动导出的 SQLite 文件（本地只读）",
+                    json!({"databaseBase64":s,"table":s,"sql":s,"page":{"type":"integer"}}),
+                ),
+                (
                     "sysmon.query_sqlite",
                     "List tables or read rows in a selected debug database",
-                    json!({"sessionId":s,"name":s,"table":s,"sql":s,"page":{"type":"integer"}}),
+                    json!({"sessionId":s,"name":s,"table":s,"sql":s,"page":{"type":"integer"},"includeSchema":{"type":"boolean"}}),
                 ),
                 (
                     "sysmon.dump_activity_stack",
@@ -146,12 +216,21 @@ impl MeguminPlugin for Monitor {
                     "dynamic",
                     "DynamicObserve",
                     p,
-                    &["sessionId"],
+                    if id == "sysmon.query_export" {
+                        &["databaseBase64"]
+                    } else {
+                        &["sessionId"]
+                    },
                 )
             })
             .collect()
     }
     async fn invoke_tool(&self, id: &str, a: Value, c: &ToolContext) -> Result<Value> {
+        if !self.inspector && id == "sysmon.query_export" {
+            let query = sql_query(&a)?;
+            let bytes = string_arg(&a, "databaseBase64")?.to_owned();
+            return tokio::task::spawn_blocking(move || sqlite::import(&bytes, &query)).await?;
+        }
         let sid = string_arg(&a, "sessionId")?;
         let (s, debuggable) = if id == "sysmon.stream_logcat" {
             let Ok(session) = self.engine.current(sid) else {
@@ -175,8 +254,19 @@ impl MeguminPlugin for Monitor {
         } else {
             self.engine.checked_process(sid, c).await?
         };
+        if matches!(
+            id,
+            "sysmon.list_sandbox_files" | "sysmon.read_shared_prefs" | "sysmon.query_sqlite"
+        ) {
+            if let Some(ws) = &c.active {
+                let snapshot = ws.snapshot.read();
+                ensure!(
+                    snapshot.summary.package_name == s.package_name,
+                    "当前应用与活动样本不一致，请切换样本或导入自有 SQLite 文件"
+                );
+            }
+        }
         let adb = &self.engine.adb;
-        let mut root_fallback: Option<String> = None;
         let cmd = match id {
             "inspector.search_loaded_classes" => {
                 let prefix = a["prefix"].as_str().unwrap_or("");
@@ -223,7 +313,6 @@ impl MeguminPlugin for Monitor {
                     .await;
             }
             "inspector.list_modules" => {
-                root_fallback = Some(format!("cat /proc/{}/maps", s.pid));
                 format!(
                     "cat /proc/{0}/maps 2>/dev/null || run-as {1} cat /proc/{0}/maps",
                     s.pid, s.package_name
@@ -234,10 +323,6 @@ impl MeguminPlugin for Monitor {
             }
             "sysmon.dump_activity_stack" => format!("dumpsys activity package {}", s.package_name),
             "sysmon.list_sandbox_files" => {
-                root_fallback = Some(format!(
-                    "for d in /data/data/{0} /data/user_de/0/{0}; do [ -d \"$d\" ] && (cd \"$d\" && find . -type f -exec stat -c '%s|%Y|%A|%n' {{}} \\;); done | sort -u",
-                    s.package_name
-                ));
                 format!(
                     "run-as {} find . -type f -exec stat -c '%s|%Y|%A|%n' {{}} \\;",
                     s.package_name
@@ -249,56 +334,16 @@ impl MeguminPlugin for Monitor {
                     identifier(name) && name.ends_with(".xml"),
                     "invalid preference file"
                 );
-                root_fallback = Some(format!(
-                    "cat /data/data/{0}/shared_prefs/{1} 2>/dev/null || cat /data/user_de/0/{0}/shared_prefs/{1}",
-                    s.package_name, name
-                ));
+
                 format!("run-as {} cat shared_prefs/{name}", s.package_name)
             }
             "sysmon.query_sqlite" => {
                 let name = string_arg(&a, "name")?;
                 ensure!(identifier(name), "invalid database name");
-                let page = a["page"].as_u64().unwrap_or(0).min(10000) * 100;
-                let query = if let Some(sql) = a["sql"].as_str().filter(|v| !v.trim().is_empty()) {
-                    let sql = sql.trim().trim_end_matches(';').trim_end();
-                    ensure!(
-                        sql.len() <= 4000 && !sql.chars().any(char::is_control),
-                        "查询过长或含控制字符"
-                    );
-                    let low = sql.to_ascii_lowercase();
-                    if low.starts_with("pragma ") {
-                        ensure!(sqlite::read_pragma(&low), "仅允许只读的 SQLite 元数据查询");
-                        sql.to_owned()
-                    } else {
-                        ensure!(
-                            low.starts_with("select ")
-                                && ![
-                                    ";",
-                                    "--",
-                                    "/*",
-                                    "readfile",
-                                    "writefile",
-                                    "load_extension",
-                                    "pragma_"
-                                ]
-                                .iter()
-                                .any(|t| low.contains(t)),
-                            "请输入单条只读 SELECT 查询"
-                        );
-                        format!("SELECT * FROM ({sql}) LIMIT 100 OFFSET {page}")
-                    }
-                } else if let Some(table) = a["table"].as_str() {
-                    ensure!(
-                        identifier(table)
-                            && table
-                                .bytes()
-                                .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
-                        "invalid table"
-                    );
-                    format!("SELECT * FROM [{table}] LIMIT 100 OFFSET {page}")
-                } else {
-                    "SELECT name,type FROM sqlite_master ORDER BY name LIMIT 500".into()
-                };
+                let query = sql_query(&a)?;
+                if a["includeSchema"] == true {
+                    return sqlite::copy_result(adb, &s, name, query, true).await;
+                }
                 if adb
                     .shell(&s.device_id, "shell:command -v sqlite3")
                     .await?
@@ -308,10 +353,7 @@ impl MeguminPlugin for Monitor {
                     return sqlite::query_copy(adb, &s, name, query).await;
                 }
                 let query = query.replace('\'', "'\\''");
-                root_fallback = Some(format!(
-                    "db=/data/data/{0}/databases/{1}; [ -f \"$db\" ] || db=/data/user_de/0/{0}/databases/{1}; sqlite3 -readonly -header -csv \"$db\" '{query}'",
-                    s.package_name, name
-                ));
+
                 format!(
                     "run-as {} sqlite3 -readonly -header -csv databases/{name} '{query}'",
                     s.package_name
@@ -319,7 +361,7 @@ impl MeguminPlugin for Monitor {
             }
             _ => bail!("unknown monitoring operation"),
         };
-        let mut text = match adb.shell(&s.device_id, &format!("shell:{cmd}")).await {
+        let text = match adb.shell(&s.device_id, &format!("shell:{cmd}")).await {
             Err(e)
                 if id == "sysmon.stream_logcat"
                     && e.downcast_ref::<tokio::time::error::Elapsed>().is_some() =>
@@ -328,20 +370,14 @@ impl MeguminPlugin for Monitor {
             }
             result => result?,
         };
-        let needs_root_fallback = text.trim_start().starts_with("run-as:")
-            || (matches!(id, "inspector.list_modules" | "sysmon.list_sandbox_files")
-                && text.trim().is_empty());
-        if needs_root_fallback {
-            if let Some(root_cmd) = root_fallback {
-                if let Ok(elevated) = adb.shell_root(&s.device_id, &root_cmd).await {
-                    text = elevated;
-                } else if text.trim_start().starts_with("run-as:") && text.contains("not debuggable")
-                {
-                    bail!("应用为非调试发行版且当前设备未获得 Root 权限；请在 Megumin-Lab 沙箱或已 Root 设备中查看");
-                }
-            } else if text.trim_start().starts_with("run-as:") && text.contains("not debuggable") {
-                bail!("应用为非调试发行版，请在 Megumin-Lab 沙箱或已 Root 设备中查看");
+        if text.trim_start().starts_with("run-as:") {
+            if text.contains("not debuggable") {
+                bail!("Android 拒绝读取，应用不是可调试版本。存储可改用自有应用导出的 SQLite 文件");
             }
+            bail!(
+                "Android 未授权调试读取，请检查应用是否已安装。{}",
+                text.chars().take(140).collect::<String>()
+            );
         }
         let diagnostic = text.trim_start();
         ensure!(
@@ -433,6 +469,10 @@ impl MeguminPlugin for Monitor {
         }
         if id == "sysmon.list_sandbox_files" {
             let rows=text.lines().filter_map(|l|{let mut f=l.splitn(4,'|');Some(json!({"bytes":f.next()?.parse::<u64>().ok()?,"mtime":f.next()?.parse::<i64>().ok()?,"permissions":f.next()?,"path":f.next()?.trim_start_matches("./")}))}).collect::<Vec<_>>();
+            ensure!(
+                text.trim().is_empty() || !rows.is_empty(),
+                "设备返回的文件清单格式无法识别，未确认是否为空"
+            );
             return Ok(json!({"sessionId":s.session_id,"text":text,"files":rows}));
         }
         if id == "inspector.list_modules" {

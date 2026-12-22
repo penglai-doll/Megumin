@@ -1,0 +1,40 @@
+.plugin-registry {
+  container: registry / inline-size;
+  overflow-wrap: anywhere;
+  scroll-padding-block: 12px;
+}
+.plugin-registry .plugin-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 7fr) minmax(330px, 5fr);
+  gap: 20px;
+}
+.plugin-registry .plugin-hooks { grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); }
+.plugin-registry .plugin-cards { grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); }
+.plugin-registry .plugin-runner { min-width: 0; scroll-margin-block: 6px; }
+.plugin-registry > details > summary > span {
+  display: inline-flex;
+  vertical-align: middle;
+  margin-inline: 5px 10px;
+  font: 12px var(--font-sans);
+}
+.plugin-registry .plugin-cards .flex { min-width: 0; }
+.plugin-registry .plugin-cards h3 { overflow-wrap: anywhere; }
+.plugin-registry .plugin-cards button { flex: none; }
+.plugin-registry .plugin-schema { font-size: 12px; color: var(--dim); }
+.plugin-registry .plugin-schema summary { cursor: pointer; }
+.plugin-registry .plugin-schema pre {
+  font: 12px/1.6 var(--font-mono);
+  white-space: pre-wrap;
+  user-select: text;
+  max-height: 180px;
+  overflow: auto;
+}
+.plugin-registry .plugin-runner select:focus-visible,
+.plugin-registry .plugin-runner textarea:focus-visible { outline: 2px solid var(--accent); }
+@container registry (max-width: 850px) {
+  .plugin-registry .plugin-layout { grid-template-columns: minmax(0, 1fr); }
+  .plugin-registry .plugin-runner { order: -1; }
+}
+@container registry (max-width: 460px) {
+  .plugin-registry .plugin-runner .flex { flex-wrap: wrap; gap: 5px; }
+}

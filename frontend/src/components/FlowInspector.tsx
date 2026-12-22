@@ -1,12 +1,15 @@
+import {OfflineExplanation} from './OfflineExplanation';
+import { useDraft } from '../dock/workspaceMemory';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Check, ChevronDown, ChevronUp, Copy, Search, X } from 'lucide-react';
 import { protobufPreview } from './protobufPreview';
-import { useState } from 'react';
-import { Check, Copy } from 'lucide-react';
 
 type BodyPreview = {
   text?: string | null;
   base64: string;
   bytes: number;
   truncated: boolean;
+  textTruncated?: boolean;
 };
 type Header = { name: string; value: string };
 export type FlowDetail = {
@@ -24,29 +27,61 @@ export type FlowDetail = {
   responseBody: BodyPreview;
 };
 
-function renderBody(body: BodyPreview, hex: boolean) {
-  if (hex || body.text == null) {
-    if (!body.base64) return '';
+type Format = 'auto' | 'text' | 'hex' | 'proto';
+type Preview = { text: string; message?: string; warning?: boolean };
+
+function renderBody(body: BodyPreview | undefined, format: Format): Preview {
+  if (!body) return { text: '', message: '这条记录未保存正文', warning: true };
+  if (!body.bytes) return { text: '', message: '没有正文（0 B）' };
+  if (format === 'text' && body.text == null)
+    return { text: '', message: '没有可读文本，请切换至 Hex 查看原始字节。' };
+  if (format === 'hex' || format === 'proto' || body.text == null) {
+    if (!body.base64)
+      return { text: '', message: '原始字节不可用', warning: true };
     try {
+      if (format === 'proto') return { text: protobufPreview(body.base64) };
       const bytes = Uint8Array.from(atob(body.base64), (c) => c.charCodeAt(0));
-      return Array.from(
+      const text = Array.from(
         { length: Math.ceil(bytes.length / 16) },
         (_, i) =>
           (i * 16).toString(16).padStart(4, '0') +
           '  ' +
-          Array.from(bytes.slice(i * 16, i * 16 + 16), (b) =>
+          Array.from(bytes.subarray(i * 16, i * 16 + 16), (b) =>
             b.toString(16).padStart(2, '0')
           ).join(' ')
       ).join('\n');
+      return { text, message: format === 'auto' ? '无可读文本，显示 Hex' : undefined };
     } catch {
-      return body.text || '';
+      return { text: '', message: '原始字节无法解码', warning: true };
     }
   }
-  try {
-    return JSON.stringify(JSON.parse(body.text), null, 2);
-  } catch {
-    return body.text;
+  if (!body.text) return { text: '', message: '解码后正文为空' };
+  if (format === 'auto' && /^[\s]*[\[{]/.test(body.text)) {
+    try {
+      // Keep the original number literals and repeated keys when formatting JSON.
+      JSON.parse(body.text);
+      let depth = 0;
+      const indent = () => '\n' + '  '.repeat(depth);
+      const text = body.text.replace(/"(?:[^"\\]|\\.)*"|\s+|[\[\]{},:]/g, (s) => {
+        if (s.startsWith('"')) return s;
+        if (s === ':') return ': ';
+        if (s === ',') return ',' + indent();
+        if (s === ']' || s === '}') {
+          depth--;
+          return indent() + s;
+        }
+        if (s === '[' || s === '{') {
+          if (++depth > 64) throw Error();
+          return s + indent();
+        }
+        return '';
+      });
+      return { text };
+    } catch {
+      // Malformed, very deeply nested, and partial JSON remain readable as text.
+    }
   }
+  return { text: body.text };
 }
 
 function statusBadge(status: number): string {
@@ -57,105 +92,183 @@ function statusBadge(status: number): string {
   return '';
 }
 
-export function FlowInspector({ flow }: { flow: FlowDetail }) {
-  const [side, setSide] = useState<'response' | 'request'>('response');
-  const [tab, setTab] = useState<'body' | 'headers' | 'hex' | 'proto'>('body');
-  const [copied, setCopied] = useState(false);
+function CopyButton({ text }: { text: string }) {
+  const [status, setStatus] = useState('');
+  useEffect(() => {
+    if (!status) return;
+    const timer = window.setTimeout(() => setStatus(''), 1500);
+    return () => clearTimeout(timer);
+  }, [status]);
+  return (
+    <button
+      type="button" className="ui-btn sm ghost"
+      disabled={!text} aria-label="复制当前内容" title="复制当前内容"
+      onClick={async () => {
+        try {
+          await navigator.clipboard.writeText(text);
+          setStatus('已复制');
+        } catch {
+          setStatus('复制失败');
+        }
+      }}
+    >
+      {status === '已复制' ? <Check size={13} /> : <Copy size={13} />}
+      {status && <span role="status">{status}</span>}
+    </button>
+  );
+}
 
-  const body = side === 'response' ? flow.responseBody : flow.requestBody;
-  const headers =
-    (side === 'response' ? flow.responseHeaders : flow.requestHeaders) || [];
+// Keep the inspector mounted while the next record loads. Only numeric reading
+// offsets are cached, never the contents of previous requests.
+export function FlowInspector({ flow }: { flow: FlowDetail | null }) {
+  const [side, setSide] = useDraft<'response' | 'request'>('FlowInspector.side', 'response');
+  const [tab, setTab] = useDraft<'body' | 'headers'>('FlowInspector.tab', 'body');
+  const [format, setFormat] = useDraft<Format>('FlowInspector.format', 'auto');
+  const [finding, setFinding] = useDraft('FlowInspector.finding', false);
+  const [query, setQuery] = useDraft('FlowInspector.query', '');
+  const [match, setMatch] = useDraft('FlowInspector.match', 0);
+  const bodyRef = useRef<HTMLPreElement>(null);
+  const headersRef = useRef<HTMLDListElement>(null);
+  const markRef = useRef<HTMLElement>(null);
+  const positions = useRef(new Map<string, number>());
 
-  const bodyText = body?.bytes
-    ? tab === 'proto'
-      ? protobufPreview(body.base64)
-      : renderBody(body, tab === 'hex')
-    : '';
+  const body = side === 'response' ? flow?.responseBody : flow?.requestBody;
+  const headers = (side === 'response' ? flow?.responseHeaders : flow?.requestHeaders) || [];
+  const viewingBody = tab === 'body';
+  const { text, message, warning } = useMemo<Preview>(
+    () => viewingBody ? renderBody(body, format) : { text: '' },
+    [body, format, viewingBody]
+  );
+  const offsets = useMemo(() => {
+    const matches: number[] = [];
+    if (finding && query) {
+      for (let i = text.indexOf(query); i >= 0; i = text.indexOf(query, i + query.length))
+        matches.push(i);
+    }
+    return matches;
+  }, [text, finding, query]);
+  const current = Math.min(match, offsets.length - 1);
+  const offset = offsets[current];
+  const positionKey = JSON.stringify([flow?.id, side, viewingBody ? format : tab]);
+
+  useLayoutEffect(() => {
+    const pane = viewingBody ? bodyRef.current : headersRef.current;
+    if (!pane) return;
+    const mark = markRef.current;
+    if (mark) {
+      const delta = mark.getBoundingClientRect().top - pane.getBoundingClientRect().top;
+      pane.scrollTop += delta - pane.clientHeight / 3;
+    } else {
+      pane.scrollTop = positions.current.get(positionKey) ?? 0;
+    }
+  }, [positionKey, viewingBody, offset, query]);
+
+  function remember(top: number) {
+    const saved = positions.current;
+    saved.delete(positionKey);
+    if (saved.size >= 128) saved.delete(saved.keys().next().value!);
+    saved.set(positionKey, top);
+  }
+  function nextMatch(direction: number) {
+    if (offsets.length) setMatch((current + direction + offsets.length) % offsets.length);
+  }
+
+  if (!flow) return null;
+  const truncated = body?.truncated ||
+    ((format === 'auto' || format === 'text') && body?.textTruncated);
+  const issue = flow.error || flow.note ||
+    (flow.protocol === 'https-tls-error' ? 'TLS 连接失败，未获得完整的响应。' : '');
+  const label = side === 'response' ? '响应' : '请求';
+  const copyText = viewingBody ? text : headers.map(h => h.name + ': ' + h.value).join('\n');
 
   return (
     <section className="flow-inspector" aria-label="流量详情">
       <div className="flow-summary">
-        <span className="ui-badge info">{flow.method}</span>
-        <span title={flow.url} style={{ fontFamily: 'var(--font-mono)' }}>
-          {flow.url}
-        </span>
-        <span className={`ui-badge ${statusBadge(flow.status)}`}>
+        <b>{flow.method}</b>
+        <span className="flow-address" title={flow.url}>{flow.url}</span>
+        <span className={'ui-badge ' + statusBadge(flow.status)}>
           {flow.status || (flow.protocol === 'https-tls-error' ? 'TLS 失败' : '—')}
         </span>
+        <OfflineExplanation kind="request" key={flow.id} subject={flow.id}/>
       </div>
-      {(flow.note || flow.error || flow.protocol === 'https-tls-error') && (
-        <div className="ui-alert info" style={{ margin: '4px 8px' }}>
-          <span>
-            {flow.note ||
-              flow.error ||
-              '客户端拒绝了代理证书：请点击上方“安装 CA 到设备”，或检查目标应用是否启用了 SSL Pinning。'}
-          </span>
-        </div>
-      )}
+      {issue && <div className="flow-warning" role="status">{issue}</div>}
       <div className="flow-tabs">
-        <div className="seg-tabs compact">
-          {(['request', 'response'] as const).map((v) => (
-            <button
-              type="button"
-              key={v}
-              aria-pressed={v === side}
-              onClick={() => setSide(v)}
-            >
-              {v === 'request' ? '请求' : '响应'}
+        <div className="seg-tabs compact" role="group" aria-label="方向">
+          {(['response', 'request'] as const).map((value) => (
+            <button key={value} type="button" aria-pressed={side === value} onClick={() => setSide(value)}>
+              {value === 'response' ? '响应' : '请求'}
             </button>
           ))}
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-          <div className="seg-tabs compact">
-            {(['body', 'headers', 'hex', 'proto'] as const).map((v) => (
-              <button
-                type="button"
-                key={v}
-                aria-pressed={v === tab}
-                onClick={() => setTab(v)}
-              >
-                {{ body: '正文', headers: `头部 (${headers.length})`, hex: 'Hex', proto: 'Proto' }[v]}
-              </button>
-            ))}
-          </div>
-          {tab !== 'headers' && bodyText && (
+        <div className="seg-tabs compact" role="group" aria-label="内容">
+          <button type="button" aria-pressed={viewingBody} onClick={() => setTab('body')}>正文</button>
+          <button type="button" aria-pressed={!viewingBody} onClick={() => setTab('headers')}>头部 ({headers.length})</button>
+        </div>
+        {viewingBody && (
+          <select
+            className="ui-select" aria-label="正文显示方式" title="正文显示方式"
+            value={format} onChange={(e) => setFormat(e.target.value as Format)}
+          >
+            <option value="auto">自动</option>
+            <option value="text">原文</option>
+            <option value="hex">Hex</option>
+            <option value="proto">Proto</option>
+          </select>
+        )}
+        <div className="flow-inline-actions">
+          {viewingBody && (
             <button
-              type="button"
-              className="ui-btn sm ghost"
-              onClick={() => {
-                void navigator.clipboard.writeText(bodyText);
-                setCopied(true);
-                window.setTimeout(() => setCopied(false), 1400);
-              }}
-            >
-              {copied ? <Check size={11} /> : <Copy size={11} />}
-              {copied ? '已复制' : '复制'}
-            </button>
+              type="button" className="ui-btn sm ghost icon-only" aria-pressed={finding}
+              aria-label="查找正文" title="查找正文，切换请求时保留查找词"
+              onClick={() => setFinding(!finding)}
+            ><Search size={13} /></button>
           )}
+          <CopyButton key={positionKey} text={copyText} />
         </div>
       </div>
-      {tab === 'headers' ? (
-        <dl className="flow-headers">
-          {headers.length ? (
-            headers.map((h, i) => (
-              <div key={i}>
-                <dt style={{ fontFamily: 'var(--font-mono)', color: 'var(--accent)' }}>
-                  {h.name}
-                </dt>
-                <dd style={{ fontFamily: 'var(--font-mono)' }}>{h.value}</dd>
-              </div>
-            ))
-          ) : (
-            <dd style={{ padding: 10, color: 'var(--dim)' }}>无请求/响应头记录</dd>
-          )}
+      {viewingBody && finding && (
+        <div className="flow-find">
+          <input
+            autoFocus className="ui-input" aria-label="正文查找词" value={query}
+            placeholder="查找字段或内容"
+            onChange={(e) => { setQuery(e.target.value); setMatch(0); }}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing) return;
+              if (e.key === 'Enter') nextMatch(e.shiftKey ? -1 : 1);
+              if (e.key === 'Escape') { e.stopPropagation(); setFinding(false); }
+            }}
+          />
+          <span role="status">{current + 1} / {offsets.length}</span>
+          <button type="button" className="ui-btn sm ghost icon-only" disabled={!offsets.length}
+            aria-label="上一个匹配" onClick={() => nextMatch(-1)}><ChevronUp size={13} /></button>
+          <button type="button" className="ui-btn sm ghost icon-only" disabled={!offsets.length}
+            aria-label="下一个匹配" onClick={() => nextMatch(1)}><ChevronDown size={13} /></button>
+          <button type="button" className="ui-btn sm ghost icon-only"
+            aria-label="关闭查找" onClick={() => setFinding(false)}><X size={13} /></button>
+        </div>
+      )}
+      {viewingBody && truncated && (
+        <div className="flow-warning" role="status">预览已截断，仅显示部分正文</div>
+      )}
+      {!viewingBody ? (
+        <dl className="flow-headers" ref={headersRef} aria-label={label + '头部'} tabIndex={0}
+          onScroll={(e) => remember(e.currentTarget.scrollTop)}>
+          {headers.length ? headers.map((h, i) => (
+            <div key={i}><dt>{h.name}</dt><dd>{h.value}</dd></div>
+          )) : <dd>没有记录{label}头</dd>}
         </dl>
+      ) : text ? (
+        <pre className="flow-detail" aria-label={label + '正文'} tabIndex={0} ref={bodyRef}
+          onScroll={(e) => remember(e.currentTarget.scrollTop)}>
+          {offset == null ? text : <>{text.slice(0, offset)}<mark ref={markRef}>{query}</mark>{text.slice(offset + query.length)}</>}
+        </pre>
       ) : (
-        <pre className="flow-detail">{bodyText || '（空正文）'}</pre>
+        <div className="flow-message" role={warning ? 'alert' : 'status'}>{label} · {message}</div>
       )}
       <small>
-        {(body?.bytes || 0).toLocaleString()} B
-        {body?.truncated ? ' · 预览前 16 KiB' : ''}
-        {flow.mime ? ' · ' + flow.mime : ''}
+        {body && body.bytes.toLocaleString() + ' B'}
+        {text && message && ' · ' + message}
+        {side === 'response' && flow.mime && ' · ' + flow.mime}
       </small>
     </section>
   );

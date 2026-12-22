@@ -74,13 +74,19 @@ impl MeguminPlugin for SynergyPlugin {
             }
         };
         if id == "synergy.stop" {
-            let detached = invoke("dynamic.detach", json!({"sessionId":a["sessionId"]})).await;
-            self.traffic.stop().await?;
-            detached?;
-            return Ok(json!({"stopped":true}));
+            let session=string_arg(&a,"sessionId")?;
+            ensure!(!session.trim().is_empty(),"缺少有效会话");
+            let detached=invoke("dynamic.detach",json!({"sessionId":session})).await;
+            let traffic=self.traffic.stop_for_session(session).await?;
+            if detached.is_err() && traffic["stopped"]!=true {
+                bail!("未找到可断开的会话，其他监听保持原状");
+            }
+            return Ok(cleanup_result(detached.is_ok(),&traffic));
         }
         let opts = json!({"testHosts":a["testHosts"].as_array().cloned().unwrap_or_default(),"deviceId":a["deviceId"],"autoConfigureAdbProxy":a["autoConfigureAdbProxy"].as_bool().unwrap_or(false),"port":a["port"].as_u64().unwrap_or(c.settings.runtime.proxy_port as u64)});
         let proxy = invoke("traffic.start_proxy", opts).await?;
+        let capture=string_arg(&proxy,"captureId")?;
+        let started=proxy["started"]==true;
         let result = invoke(
             "dynamic.attach",
             json!({"deviceId":a["deviceId"],"packageName":a["packageName"]}),
@@ -89,13 +95,13 @@ impl MeguminPlugin for SynergyPlugin {
         let session = match result {
             Ok(s) => s,
             Err(e) => {
-                self.traffic.stop().await?;
+                if started { self.traffic.rollback_capture(capture).await?; }
                 return Err(e);
             }
         };
         let sid = string_arg(&session, "sessionId")?;
         let result = async {
-            self.traffic.bind_session(sid).await?;
+            self.traffic.bind_session(sid,capture,!started).await?;
             invoke(
                 "dynamic.deploy_probe",
                 json!({"sessionId":sid,"probeId":"probe.network"}),
@@ -106,9 +112,35 @@ impl MeguminPlugin for SynergyPlugin {
         .await;
         if let Err(e) = result {
             let _ = invoke("dynamic.detach", json!({"sessionId":sid})).await;
-            self.traffic.stop().await?;
+            if started { self.traffic.rollback_capture(capture).await?; }
+            else { self.traffic.stop_for_session(sid).await?; }
             return Err(e);
         }
         Ok(json!({"session":session,"proxy":proxy}))
+    }
+}
+
+fn cleanup_result(detached: bool, traffic:&Value)->Value {
+    let unrelated=traffic["active"]==true;
+    let stopped=traffic["stopped"]==true;
+    let warning=traffic["restoreWarning"].is_string();
+    let capture=if traffic["released"]==true {"preserved"}else if unrelated {"unrelated"}else if stopped {"stopped"}else{"idle"};
+    let message=if warning {"监听已停止，设备状态恢复未确认"}
+        else if !detached {"关联监听已停止，应用会话断开未确认"}
+        else if traffic["released"]==true {"会话已断开，保留原有监听"}
+        else if unrelated {"会话已断开，其他监听未受影响"}
+        else if stopped {"会话和关联监听均已停止"}
+        else {"会话已断开，没有关联监听"};
+    json!({"stopped":detached&&!warning,"detached":detached,"capture":capture,
+        "restorePending":warning,"partial":warning||!detached,"message":message})
+}
+#[cfg(test)]
+mod cleanup_tests{
+    use super::*;
+    #[test]
+    fn partial_is_not_complete(){
+        assert_eq!(cleanup_result(false,&json!({"stopped":true}))["partial"],true);
+        assert_eq!(cleanup_result(true,&json!({"stopped":true,"restoreWarning":"test"}))["stopped"],false);
+        assert_eq!(cleanup_result(true,&json!({"active":true}))["capture"],"unrelated");
     }
 }

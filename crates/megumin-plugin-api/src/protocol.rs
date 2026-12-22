@@ -280,6 +280,13 @@ pub struct WorkspaceSnapshot {
     pub explosion: Option<ExplosionReport>,
 }
 
+impl WorkspaceSnapshot {
+    /// A file opened explicitly as DEX is never an installable application.
+    pub fn standalone_dex(&self) -> bool {
+        self.file_name.to_ascii_lowercase().ends_with(".dex")
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DynamicDevice {

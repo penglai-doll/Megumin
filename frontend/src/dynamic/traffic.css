@@ -1,0 +1,241 @@
+/* Container dimensions follow the Dockview group, even in a floating window. */
+.traffic-studio {
+  container: traffic / size;
+  width: 100%;
+}
+.traffic-studio .traffic-main { position: relative; }
+.traffic-studio .traffic-controls {
+  max-height: 52%;
+  overflow: auto;
+  flex: none;
+}
+.traffic-controls .dock-menu-anchor { position: static; margin-left: auto; }
+.traffic-controls .dock-menu.align-right {
+  top: 34px;
+  right: 6px;
+  max-height: calc(100% - 38px);
+  overflow: auto;
+}
+.traffic-controls .ui-alert { overflow-wrap: anywhere; flex-wrap: wrap; }
+.traffic-controls .d-bar-sub input { max-width: 100%; }
+.traffic-controls .traffic-filters button { max-width: 100%; }
+.traffic-controls .traffic-filters button > span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.traffic-browser,
+.traffic-records,
+.traffic-reader {
+  display: flex;
+  min-height: 0;
+  min-width: 0;
+  position: relative;
+}
+.traffic-browser { flex: 1; overflow: hidden; }
+.traffic-studio .traffic-host-tree {
+  position: absolute;
+  inset: 0 auto 0 0;
+  z-index: 2;
+  width: min(90%, 310px);
+  max-width: none;
+  min-width: 0;
+  box-shadow: 6px 0 16px rgb(0 0 0 / 15%);
+}
+.traffic-host-tree .traffic-host-head { gap: 8px; }
+.traffic-host-tree .traffic-host-head > span:first-child { margin-right: auto; }
+.traffic-host-tree .traffic-host-scroll summary span:first-child,
+.traffic-host-tree .traffic-host-btn span:first-child { white-space: nowrap; }
+.traffic-records {
+  container: records / inline-size;
+  flex: 0 0 auto;
+  flex-direction: column;
+  overflow: auto;
+}
+.traffic-studio[data-reading="false"] .traffic-records { flex-grow: 1; }
+.traffic-records .flow-row.selected { box-shadow: inset 3px 0 var(--accent); }
+.traffic-records .flow-row :is(.ui-badge, .flow-ms) { font-size: 11.5px; }
+.traffic-records .flow-row .ui-badge { border-radius: 5px; }
+.traffic-records .flow-list-head { padding-block: 8px; font-size: 11.5px; }
+.traffic-records .flow-row .flow-url { font-size: 12px; }
+.traffic-records .flow-url-short,
+.traffic-records .flow-url-host { display: none; }
+.traffic-records .flow-duration { left: auto; right: 10px; }
+.traffic-splitter {
+  flex: 0 0 9px;
+  position: relative;
+  touch-action: none;
+  user-select: none;
+  cursor: col-resize;
+  background: linear-gradient(to right, transparent 4px, var(--line) 4px 5px, transparent 5px);
+}
+.traffic-splitter::before {
+  content: '';
+  position: absolute;
+  left: 3px;
+  top: calc(50% - 18px);
+  width: 3px;
+  height: 36px;
+  border-radius: 2px;
+  background: var(--dim);
+}
+.traffic-splitter:is(:hover, :focus-visible, :active) { background: var(--active); }
+.traffic-splitter:is(:hover, :focus-visible, :active)::before { background: var(--accent); }
+
+.traffic-reader {
+  flex: 1;
+  flex-direction: column;
+  overflow: auto;
+  container: reader / inline-size;
+}
+.traffic-reader[hidden] { display: none; }
+.traffic-reader-nav,
+.traffic-reader .flow-tabs,
+.traffic-reader .flow-find {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--line);
+}
+.traffic-reader-nav { background: var(--panel); }
+.traffic-reader-nav span, .flow-find span {
+  color: var(--dim);
+  font: 11.5px var(--font-mono);
+  white-space: nowrap;
+}
+.traffic-reader-nav .traffic-source,
+.traffic-reader-nav .ui-btn[aria-haspopup] { margin-left: auto; }
+.traffic-reader-nav .traffic-source + button[aria-haspopup] { margin-left: 0; }
+.traffic-reader .flow-inspector {
+  flex: 1 0 auto;
+  height: 0;
+  min-height: min-content;
+  max-height: none;
+  border-top: none;
+  overflow: visible;
+}
+.traffic-reader .flow-summary {
+  padding: 8px 11px;
+  gap: 9px;
+  font: 12px var(--font-mono);
+}
+.traffic-reader .flow-summary .ui-badge { flex: none; }
+.traffic-reader .flow-summary b { color: var(--ink); }
+.traffic-reader .flow-address { user-select: text; }
+.traffic-reader .flow-tabs {
+  justify-content: flex-start;
+  font-size: 12px;
+}
+.traffic-reader .flow-tabs .seg-tabs button { font-size: 12px; padding: 2px 7px; }
+.traffic-reader .flow-tabs .ui-select { height: 26px; padding: 0 4px; }
+.traffic-reader .flow-inline-actions { margin-left: auto; }
+.traffic-reader .flow-find { flex-wrap: nowrap; }
+.traffic-reader .flow-find input { flex: 1; height: 26px; }
+.traffic-reader .flow-detail,
+.traffic-reader .flow-headers {
+  flex: 1 0 90px;
+  min-height: 90px;
+  margin: 0;
+  border: none;
+  padding: 12px;
+  font: var(--code-size, 13px)/1.65 var(--font-mono);
+  user-select: text;
+  overflow-wrap: anywhere;
+  scroll-padding: 16px;
+}
+.traffic-reader .flow-detail mark {
+  background: var(--gold-300, #ffdd76);
+  color: #201708;
+  border-radius: 2px;
+}
+.traffic-reader .flow-headers div {
+  grid-template-columns: minmax(0, 36%) minmax(0, 1fr);
+  padding-block: 7px;
+}
+.traffic-reader .flow-headers dt { color: var(--accent); }
+.traffic-reader .flow-inspector > small {
+  padding: 5px 10px;
+  border-top: 1px solid var(--line);
+  color: var(--dim);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+.flow-warning {
+  color: var(--warn);
+  background: var(--warn-bg);
+  padding: 5px 10px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  max-height: 62px;
+  flex: none;
+  overflow: auto;
+}
+.flow-message {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  margin: auto;
+  padding: 24px;
+  color: var(--dim);
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+.flow-message[role="alert"] strong { color: var(--danger); }
+
+/* Leave the virtual list mounted at its original size under the reader. */
+.traffic-studio[data-focus="true"] :is(.traffic-controls, .traffic-records) { visibility: hidden; }
+.traffic-studio[data-focus="true"] .traffic-browser { position: static; overflow: visible; }
+.traffic-studio[data-focus="true"] .traffic-splitter { display: none; }
+.traffic-studio[data-focus="true"] .traffic-reader { position: absolute; inset: 0; }
+@container traffic (max-width: 719px) {
+  .traffic-studio[data-reading="true"] :is(.traffic-controls, .traffic-records) { visibility: hidden; }
+  .traffic-studio[data-reading="true"] .traffic-browser { position: static; overflow: visible; }
+  .traffic-studio[data-reading="true"] :is(.traffic-splitter, .traffic-focus) { display: none; }
+  .traffic-studio[data-reading="true"] .traffic-reader { position: absolute; inset: 0; }
+  .traffic-controls .d-bar .ui-search-wrap { flex-basis: 100% !important; order: 2; }
+}
+@container records (max-width: 719px) {
+  .traffic-records :is(.flow-row, .flow-list-head) {
+    grid-template-columns: 51px 40px minmax(0, 1fr) 62px;
+    gap: 5px;
+    padding-inline: 7px;
+  }
+  .traffic-records .flow-row .ui-badge { padding-inline: 2px; font-size: 10.5px; }
+  .traffic-records .flow-url { position: relative; display: flex; flex-direction: column; }
+  .traffic-records .flow-url svg { position: absolute; inset: 4px auto auto 0; }
+  .traffic-records .flow-url svg ~ .flow-url-short { padding-left: 15px; }
+  .traffic-records .flow-url > span:not(.flow-url-short) { display: none; }
+  .traffic-records .flow-url .flow-url-short,
+  .traffic-records .flow-url .flow-url-host {
+    display: block;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .traffic-records .flow-url .flow-url-host { color: var(--dim); font-size: 10.5px; }
+}
+@container records (max-width: 385px) {
+  .traffic-records :is(.flow-row, .flow-list-head) {
+    grid-template-columns: 47px 36px minmax(0, 1fr);
+  }
+  .traffic-records .flow-row .flow-ms,
+  .traffic-records .flow-duration,
+  .traffic-records .flow-list-head > span:last-child { display: none; }
+}
+@container reader (max-width: 375px) {
+  .traffic-reader .flow-tabs .seg-tabs button { padding: 2px 4px; }
+  .traffic-reader .flow-tabs, .traffic-reader .flow-find, .traffic-reader-nav { gap: 2px; padding: 4px; }
+  .traffic-reader .flow-headers div { grid-template-columns: minmax(0, 1fr); }
+}
+
+@container traffic (max-height: 320px) {
+  .traffic-reader .flow-detail,
+  .traffic-reader .flow-headers { flex-basis: 64px; min-height: 64px; padding: 6px 10px; }
+  .traffic-reader .flow-summary { padding-block: 4px; }
+  .traffic-reader .flow-inspector > small { padding-block: 2px; }
+  .traffic-reader .flow-warning { max-height: 40px; }
+}

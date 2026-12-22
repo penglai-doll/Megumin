@@ -53,15 +53,21 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   onOpenStaticTab,
   onOpenDynamic,
 }) => {
-  const {t,settings}=usePrefs();
+  const {t,settings,client}=usePrefs();
+  const simple = settings.appearance.experience === 'simple';
   const report = workspace.explosion;
   const stages = liveStages || report?.stages || [];
   const riskScore = report?.riskScore ?? 0;
   const mana = explosionCasting ? liveMana : report ? report.manaRemaining : 100;
 
   if (!workspace.id) return <div className="h-full overflow-auto megumin-atelier-bg p-6"><section className="welcome-apk">
-    <img className="welcome-art" src="./assets/megumin-hero-art.jpg" alt="" /><div className="welcome-content"><h1>{settings.appearance.chuunibyou?'开启新的魔导档案':'打开 APK 开始分析'}</h1>
-    <p>导入 Android 安装包，查看清单、源码、原生库及签名。连接调试设备后，可以把运行事件与源码对照。</p><button className="command primary" onClick={onOpenApk}><FileCode2 size={17}/>选择 APK 文件</button></div></section></div>;
+    <img className="welcome-art" src="./assets/megumin-hero-art.jpg" alt="" /><div className="welcome-content"><h1>{settings.appearance.chuunibyou?'开启新的魔导档案':'打开 APK 或 DEX'}</h1>
+    <p>导入安装包查看清单、源码和签名。也可以从示例开始，试着找到一条请求的返回内容。</p>
+    <div className="welcome-actions">
+      <button className="command primary" onClick={onOpenApk}><FileCode2 size={17}/>选择 APK 或 DEX 文件</button>
+      {client.isTauriDesktop && client.isLive && <button className="command" onClick={() => location.search = '?sample'}>体验请求示例</button>}
+      <button className="command" onClick={onOpenDynamic}>进入动态分析</button>
+    </div></div></section></div>;
   return (
     <div className="h-full overflow-y-auto megumin-atelier-bg p-6 space-y-6">
       {/* CINEMATIC ILLUSTRATED EXPLOSION HERO STAGE */}
@@ -207,7 +213,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                 className="px-4 py-2 rounded-xl text-[12px] font-medium text-[#f6d27a] bg-[#d9a441]/14 hover:bg-[#d9a441]/24 border border-[#d9a441]/40 flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
               >
                 <Activity className="w-3.5 h-3.5" />
-                <span>进入动态工作台 · 一键抓包</span>
+                <span>进入动态分析</span>
               </button>
             )}
           </div>
@@ -397,9 +403,10 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                       </div>
                       <h3 className="text-[13.5px] font-semibold text-white">{finding.title}</h3>
                       <p className="text-xs text-[#aaa0bf] leading-relaxed">{finding.description}</p>
-                      <div className="expert-only text-[11px] font-mono-code text-[#f6d27a]/90 bg-[color:var(--surface-low,#08070d)] border border-white/[0.07] rounded-lg px-3 py-1.5 overflow-x-auto">
-                        {finding.evidence}
-                      </div>
+                      <details open={!simple} className="text-[11px] font-mono-code text-[#f6d27a]/90 bg-[color:var(--surface-low,#08070d)] border border-white/[0.07] rounded-lg px-3 py-1.5 overflow-x-auto">
+                        <summary className="cursor-pointer text-xs">查看证据</summary>
+                        <div className="select-text whitespace-pre-wrap [overflow-wrap:anywhere] pt-1">{finding.evidence}</div>
+                      </details>
                     </div>
 
                     <div className="flex items-center gap-1.5 shrink-0">
@@ -426,7 +433,10 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
         </div>
 
         {/* Right Intel Column: 6-Axis 风险分布概览 + Baseline */}
-        <div className="expert-only xl:col-span-4 space-y-5">
+        <details open={!simple} className={simple ? 'order-first col-span-full space-y-3' : 'xl:col-span-4 space-y-5'}>
+          <summary className="cursor-pointer text-sm font-semibold text-[color:var(--accent)]">
+            风险分布、第三方 SDK 与清单基线
+          </summary>
           <div className="rounded-2xl glass-panel-gold p-5">
             <div className="flex items-center justify-between mb-2">
               <h3 className="text-[11px] font-arcane tracking-[0.16em] uppercase text-[#f6d27a]">
@@ -451,7 +461,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               ) : (
                 <span className="font-mono-code text-emerald-400 flex items-center gap-1">
                   <ShieldCheck className="w-3.5 h-3.5" />
-                  无常规加固壳
+                  {workspace.classes.length?'未见明确迹象':'无法判断'}
                 </span>
               )}
             </div>
@@ -492,7 +502,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               </div>
             ))}
           </div>
-        </div>
+        </details>
       </section>
     </div>
   );
